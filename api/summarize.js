@@ -148,7 +148,7 @@ const PROMPT_SUMMARY_CHARS = 1500;  // 클러스터링 프롬프트에 같이 �
 const MAX_FACTS = 30;               // 사건(update) 하나에 저장할 숫자·사실 줄 수 한도
 const MAX_FACT_CHARS = 300;         // 한 줄 최대 길이
 const SPLIT_MIN_CHARS = 300;        // 이보다 짧은 텔레그램 글은 "뉴스정리" 분리 후보에서 뺌(짧은 글은 쪼갤 게 없음)
-const SPLIT_TEXT_CHARS = 1500;      // 분리 단계에 보여줄 원문 최대 길이(원문 3000자 × 수십 건이면 프롬프트가 너무 커짐)
+const SPLIT_TEXT_CHARS = 3000;      // 분리 단계에 보여줄 원문 최대 길이 — 저장된 원문 전체(2026-11-29 1500→3000: 뒤쪽 뉴스가 안 나뉘었음)
 const MAX_EXISTING_CLUSTERS = 80;   // 프롬프트에 보여줄 "오늘 진행 중인 클러스터" 최대 개수(이보다 많아도
                                      // 아래 중복 방지 안전장치가 전체 클러스터를 대상으로 한 번 더 검사함)
 const MAX_TOKENS = 40000;           // 리포트 숫자 요약이 길어질 수 있어 넉넉히 잡음
@@ -274,6 +274,170 @@ function clusterOrigin(clusterRow) {
   return isTelegramSourceStr(sources[0].source) ? "telegram" : "other";
 }
 
+// ── 카드 하나 = 사건 하나 (2026-11-29 추가) ───────────────────────────
+// 사용자: "원본이 여러 내용을 담고 있으면 그중 하나가 제목이 되고 나머지가 그 안에 같이 묶인다. 따로따로 다 나눠라".
+// 실제 데이터로 재 보니, 글이 2개 이상 묶인 카드의 원문 연결 중 약 40%가 제목과 거의 상관없는 글이었음.
+// 원인: AI에게 "같은 회사·섹터면 하나로 묶어도 됨"이라고 시켰고, 코드는 AI가 묶은 대로 다 받았음.
+// 지금은 AI 지시를 "사건 하나만"으로 바꾸고, 그래도 묶어 오면 코드가 아래 세 규칙으로 떼어 냄:
+//  (1) 한 원문에서 쪼갠 서로 다른 조각은 절대 같은 카드에 넣지 않음
+//  (2) 제목의 주어(회사 등)가 그 글에 없으면 떼어 냄(말은 비슷한데 회사가 다른 경우)
+//  (3) 제목의 말이 그 글에 SAME_STORY_MIN만큼도 안 나오면 떼어 냄
+// 떼어 낸 글은 혼자 카드가 되고, needs_review 표시를 달아 다시 보기(rescoreOldClusters)가 제목·중요도·숫자를 새로 매김.
+const SAME_STORY_MIN = 0.34;
+const SUBJECT_FREE_MIN = 0.6;   // 이만큼 겹치면 주어 표기가 달라도 같은 사건으로 봄
+const FORWARD_TITLE_SIM = 0.8;  // 다른 채널이 그대로 퍼 나른 글
+const ALIASES = [["앤스로픽", "anthropic"], ["엔트로픽", "anthropic"], ["엔비디아", "nvidia"], ["테슬라", "tesla"], ["애플", "apple"], ["구글", "google"], ["마이크론", "micron"],
+  ["오픈에이아이", "openai"], ["오픈ai", "openai"], ["마이크로소프트", "microsoft"], ["아마존", "amazon"], ["브로드컴", "broadcom"], ["인텔", "intel"], ["메타", "meta"],
+  ["에스케이", "sk"], ["스페이스엑스", "spacex"], ["스페이스x", "spacex"], ["골드만삭스", "goldman"], ["트렌드포스", "trendforce"],
+  ["시추에이셔널 어웨어니스", "situational awareness"], ["팔란티어", "palantir"], ["화웨이", "huawei"]];
+// 제목 첫 낱말이 이런 넓은 말이면 주어 검사를 하지 않음
+const GENERIC_SUBJECTS = new Set(["미국", "중국", "한국", "일본", "대만", "유럽", "글로벌", "세계", "국내", "해외", "정부", "ai", "인공지능", "반도체", "메모리", "증시", "주식시장", "시장", "업계", "올해", "내년"]);
+function normStory(s) {
+  let t = String(s || "").toLowerCase().replace(/&[#a-z0-9]+;/g, " ").replace(/(\d),(?=\d)/g, "$1");
+  for (const [ko, en] of ALIASES) t = t.split(ko).join(en);
+  return t;
+}
+function storyTokens(s) {
+  const out = new Set();
+  for (const w of normStory(s).match(/[가-힣]+|[a-z]+|\d+(?:\.\d+)?/g) || []) {
+    if (/^[가-힣]/.test(w)) for (let i = 0; i < w.length - 1; i++) out.add(w.slice(i, i + 2));
+    else out.add(w);
+  }
+  return out;
+}
+// 함께 보는 글들에서 흔한 말("전망", "상향")은 가볍게, 드문 말(회사·제품·숫자)은 무겁게 셈
+function storyWeigher(docs) {
+  const df = new Map();
+  for (const d of docs) for (const t of storyTokens(d)) df.set(t, (df.get(t) || 0) + 1);
+  return t => Math.log(1 + (docs.length + 5) / ((df.get(t) || 0) + 1));
+}
+// a의 말이 b에 얼마나 나오는가(0~1)
+function coverage(a, b, weight) {
+  const A = storyTokens(a), B = storyTokens(b);
+  let hit = 0, all = 0;
+  for (const t of A) { const w = weight(t); all += w; if (B.has(t)) hit += w; }
+  return all ? hit / all : 0;
+}
+function headlineSubject(headline) {
+  const first = normStory(headline).replace(/^\s*\[[^\]]*\]/, "").replace(/^[^0-9a-z가-힣]+/, "").split(/[\s,·:/(]+/)[0] || "";
+  const word = first.replace(/(의|은|는|이|가|와|과|도|에서|에)$/, "").replace(/[^0-9a-z가-힣]/g, "");
+  return word.length >= 2 && !GENERIC_SUBJECTS.has(word) ? word : "";
+}
+export function matchStory(headline, text, weight) {
+  const score = coverage(headline, text, weight);
+  const subject = headlineSubject(headline);
+  const hasSubject = !subject || normStory(text).replace(/\s+/g, "").includes(subject);
+  return { score, ok: score >= SAME_STORY_MIN && (hasSubject || score >= SUBJECT_FREE_MIN) };
+}
+// members([{key,url,title,text}])를 제목 아래에 남길 것(keep)과 떼어 낼 것(drop)으로 나눔.
+// taken: 이미 그 카드에 들어 있는 원문(url → 조각 제목들). keepOne: 하나도 안 맞아도 가장 닮은 하나는 남김(새 카드·기존 카드 풀기).
+function partitionStory(headline, members, weight, { taken = new Map(), keepOne = false } = {}) {
+  const scored = members.map(m => ({ m, ...matchStory(headline, m.text, weight) })).sort((a, b) => b.score - a.score);
+  const keep = [], drop = [];
+  const used = new Map([...taken].map(([u, set]) => [u, new Set(set)]));
+  const samePost = m => used.has(m.url) && !used.get(m.url).has(m.title); // 같은 원문의 다른 조각이 이미 있음
+  const add = m => { keep.push(m); if (!used.has(m.url)) used.set(m.url, new Set()); used.get(m.url).add(m.title); };
+  for (const x of scored) if (x.ok && !samePost(x.m)) add(x.m);
+  if (!keep.length && keepOne && scored.length) add(scored[0].m);
+  for (const { m } of scored) {
+    if (keep.includes(m)) continue;
+    if (!samePost(m) && keep.some(k => k.url !== m.url && headlineSimilarity(k.title, m.title) >= FORWARD_TITLE_SIM)) add(m);
+    else drop.push(m);
+  }
+  return { keep, drop };
+}
+// 설명 줄·숫자 줄을 가장 많이 겹치는 글의 것으로 보고, 남긴 글의 줄만 남김
+function ownLines(lines, members, keptKeys, weight) {
+  return lines.filter(line => {
+    let best = null, bestScore = 0;
+    for (const m of members) {
+      const s = coverage(line, m.text, weight);
+      if (s > bestScore || (s === bestScore && s > 0 && keptKeys.has(m.key))) { best = m; bestScore = s; }
+    }
+    return best ? keptKeys.has(best.key) : false;
+  });
+}
+const noteLines = note => String(note || "").split(/\n|\\n/).map(l => l.trim()).filter(Boolean);
+function urlTitles(sources) {
+  const map = new Map();
+  for (const s of sources || []) { if (!s || !s.url) continue; if (!map.has(s.url)) map.set(s.url, new Set()); map.get(s.url).add(s.title); }
+  return map;
+}
+// 두 묶음에 같은 원문의 서로 다른 조각이 있는가
+function clashesSamePost(takenMap, idxList, items) {
+  return idxList.some(i => { const it = items[i - 1]; const set = takenMap.get(it.url); return !!set && !set.has(it.title); });
+}
+
+// 이미 묶여 버린 카드 풀기(2026-11-29): 위 규칙이 생기기 전에 만든 오늘·어제 카드에서 제목과 다른 글을 떼어 냄.
+// 한 번 본 카드는 마지막 이력에 unbundled 표시를 해서 다시 안 봄. 새 규칙 이후에 만든 카드(UNBUNDLE_BEFORE 이후)는 대상이 아님.
+const UNBUNDLE_BEFORE = "2026-11-29T05:00:47.521Z";
+const UNBUNDLE_BATCH = 80; // 한 번 실행에 푸는 카드 수
+export async function unbundleClusters(sb) {
+  const now = Date.now();
+  const days = [kstDayKey(new Date(now)), kstDayKey(new Date(now - 24 * 3600e3))];
+  const { data: rows, error } = await sb.from("clusters")
+    .select("id, day_key, headline, impact, targets, why, sources, updates, created_at, updated_at").in("day_key", days);
+  if (error) throw error;
+  const pending = (rows || []).filter(c => (c.sources || []).length >= 2 && (c.updates || []).length
+    && !(c.updates || []).some(u => u && u.unbundled) && new Date(c.created_at || c.updated_at) < new Date(UNBUNDLE_BEFORE)).slice(0, UNBUNDLE_BATCH);
+  if (!pending.length) return 0;
+  const urls = [...new Set(pending.flatMap(c => c.sources.map(s => s.url)).filter(Boolean))];
+  const textByUrl = new Map();
+  for (let i = 0; i < urls.length; i += 50) {
+    const { data: its, error: itErr } = await sb.from("items").select("url, title, summary").in("url", urls.slice(i, i + 50));
+    if (itErr) throw itErr;
+    for (const it of its || []) textByUrl.set(it.url, { title: String(it.title || ""), text: String(it.summary || it.title || "").replace(/\s+/g, " ").trim() });
+  }
+  const membersOf = c => c.sources.filter(s => s && s.url).map((s, i) => ({ key: i, url: s.url, title: String(s.title || ""), s,
+    text: s.detail ? `${s.title} ${s.detail}` : `${s.title} ${sourceTextFor(s, textByUrl.get(s.url))}` }));
+  const all = pending.map(membersOf);
+  const weight = storyWeigher(all.flat().map(m => m.text));
+  let split = 0;
+  for (let n = 0; n < pending.length; n++) {
+    const c = pending[n], members = all[n];
+    const { keep, drop } = partitionStory(c.headline, members, weight, { keepOne: true });
+    const last = c.updates.length - 1;
+    if (!drop.length) {
+      const { error: e } = await sb.from("clusters").update({ updates: c.updates.map((u, i) => i === last ? { ...u, unbundled: true } : u) }).eq("id", c.id);
+      if (e) throw e;
+      continue;
+    }
+    // 떼어 낸 글: 서로 같은 글(다른 채널이 퍼 나른 것)끼리만 다시 묶음
+    const bundles = [];
+    for (const m of drop) {
+      const home = bundles.find(b => b.every(x => x.url !== m.url || x.title === m.title) && b.some(x => headlineSimilarity(x.title, m.title) >= FORWARD_TITLE_SIM));
+      if (home) home.push(m); else bundles.push([m]);
+    }
+    const newRows = bundles.map(b => {
+      const sources = b.map(m => m.s);
+      const times = sources.map(s => s.published_at).filter(Boolean).sort();
+      const at = times.length ? times[times.length - 1] : c.updated_at;
+      return { day_key: kstDayKey(new Date(at)), headline: b[0].title || c.headline, impact: "low", targets: [], why: "",
+        sources, updates: [{ at, note: "새로 감지됨", needs_review: true, unbundled: true }], created_at: at, updated_at: at };
+    });
+    const { error: insErr } = await sb.from("clusters").insert(newRows);
+    if (insErr) throw insErr;
+    const keptKeys = new Set(keep.map(m => m.key));
+    const updates = c.updates.map((u, i) => {
+      const { score, reason, style, ...rest } = u; // 점수·이유는 섞인 상태에서 매긴 것이라 버리고 다시 매김
+      const next = { ...rest, note: ownLines(noteLines(u.note), members, keptKeys, weight).join("\n") };
+      if (u.facts) next.facts = ownLines(u.facts, members, keptKeys, weight);
+      if (i === last) { next.unbundled = true; next.needs_review = true; }
+      return next;
+    });
+    const keptSources = members.filter(m => keptKeys.has(m.key)).map(m => m.s);
+    const hay = normStory([c.headline, ...keep.map(m => m.text)].join(" ")).replace(/\s+/g, "");
+    const targets = (c.targets || []).filter(t => hay.includes(normStory(t).replace(/\s+/g, "")));
+    const why = [...updates].reverse().map(u => u.note).find(Boolean) || "";
+    const { error: upErr } = await sb.from("clusters")
+      .update({ sources: keptSources, updates, targets: targets.length ? targets : (c.targets || []).slice(0, 1), why }).eq("id", c.id);
+    if (upErr) throw upErr;
+    split += newRows.length;
+  }
+  console.log(`묶인 카드 ${pending.length}개 점검, ${split}개로 따로 떼어 냄`);
+  return split;
+}
+
 // targets가 끝까지 비어있을 때 최후의 안전장치로 채우는 카테고리 기반 태그
 function deriveCategoryFallbackTag(idxList, items) {
   const counts = {};
@@ -343,15 +507,13 @@ const IMPACT_RULES = `(2026-11-28 사용자가 직접 정한 기준 — 핵심�
 const UPDATE_TOOL = {
   name: "emit_updates",
   description:
-    "새로 들어온 헤드라인들을 검토해서 클러스터로 정리한다. 클러스터링 기본 원칙: " +
-    "(1) 특정 회사 고유의 이벤트(그 회사만의 계약·실적·투자·공장/설비 소식 등)는 그 회사 이름 단위로 클러스터링한다. " +
-    "(2) 특정 회사 하나로 좁혀지지 않고 여러 회사에 걸친 섹터/산업 전반의 흐름(예: 특정 부품 공급 동향, 수요 전망, 가격 추세 등)은 " +
-    "섹터/테마 이름 단위로 클러스터링하고, 관련된 여러 회사를 targets에 함께 태깅한다. " +
-    "(3) 같은 회사(또는 같은 섹터/테마) + 같은 사건이면 반드시 하나의 클러스터로 합치고, 별도의 새 클러스터로 쪼개지 않는다 — " +
-    "단 같은 회사라도 사건 자체가 다르면 절대 하나로 합치지 않는다. " +
+    "새로 들어온 헤드라인들을 검토해서 클러스터로 정리한다. 클러스터 하나 = 사건 하나. 클러스터링 기본 원칙: " +
+    "(1) 같은 사건(같은 발표·같은 보도·같은 리포트의 같은 내용)을 다룬 글끼리만 하나로 합친다. " +
+    "(2) 같은 회사·섹터·테마·인물·증권사라는 이유만으로는 절대 합치지 않는다. 사건이 다르면 각각 따로 만든다. " +
+    "(3) 같은 사건인지 헷갈리면 합치지 말고 따로 만든다. " +
     "(4) targets는 절대 비워두지 않는다 — 최소 1개는 회사명 또는 섹터/테마명으로 채우고, 첫 번째 항목이 이 클러스터를 " +
     "가장 잘 대표하는 회사/섹터명이 되도록 한다(화면에서 이 순서로 그룹핑됨). " +
-    "[오늘 진행 중인 클러스터] 중 같은 회사 또는 같은 섹터·테마 + 같은 사건을 다루는 게 있으면 그 클러스터로 합치고, " +
+    "[오늘 진행 중인 클러스터] 중 바로 그 사건을 다루는 게 있으면 그 클러스터로 합치고, " +
     "없으면 새 클러스터를 만든다. 입력된 신규 헤드라인 전체가 빠짐없이, 정확히 하나의 update에 포함되어야 한다.",
   input_schema: {
     type: "object",
@@ -365,11 +527,11 @@ const UPDATE_TOOL = {
             indices: {
               type: "array",
               items: { type: "integer" },
-              description: "이 update에 속하는 [신규 헤드라인] 번호 목록 (1부터 시작, 최소 1개). 같은 회사 또는 같은 섹터/테마의 신규 헤드라인끼리는 하나로 묶어도 됨",
+              description: "이 update에 속하는 [신규 헤드라인] 번호 목록 (1부터 시작, 최소 1개). 대부분 1개. 2개 이상은 완전히 같은 사건을 다룬 글일 때만(같은 회사·섹터라는 이유로는 묶지 말 것)",
             },
             existing_cluster_ref: {
               type: "integer",
-              description: "[오늘 진행 중인 클러스터] 목록에서 같은 회사 또는 같은 섹터/테마 + 같은 사건인 클러스터의 번호. 해당하는 기존 클러스터가 없으면 0",
+              description: "[오늘 진행 중인 클러스터] 목록에서 바로 그 사건을 다루는 클러스터의 번호. 회사·섹터만 같고 사건이 다르면 0. 해당하는 게 없으면 0",
             },
             headline: {
               type: "string",
@@ -422,7 +584,9 @@ const TELEGRAM_SPLIT_TOOL = {
   name: "split_telegram_digests",
   description:
     "텔레그램 원문 중에서 여러 개의 서로 다른 뉴스/이슈가 한 번에 정리되어 올라온 글(뉴스정리·데일리 브리핑 스타일)이 있으면, " +
-    "그 글들만 골라서 각각 개별 뉴스 단위로 나눠서 반환한다. 하나의 이슈만 다루는 일반적인 글은 결과에 포함시키지 않는다(그런 항목은 원래대로 유지됨).",
+    "그 글들만 골라서 각각 개별 뉴스 단위로 나눠서 반환한다. story 하나 = 사건 하나이고, 글에 담긴 서로 다른 사건은 하나도 빼거나 합치지 않는다. " +
+    "반대로 한 사건(한 회사의 한 발표, 한 보고서의 한 주장)에 딸린 여러 논점·숫자는 나누지 말고 한 story에 담는다. " +
+    "하나의 이슈만 다루는 일반적인 글은 결과에 포함시키지 않는다(그런 항목은 원래대로 유지됨).",
   input_schema: {
     type: "object",
     properties: {
@@ -547,7 +711,7 @@ async function splitTelegramDigests(items, { GEMINI_API_KEY }) {
     `하나의 이슈만 다루는 글은 결과에 포함시키지 말 것.\n\n[텔레그램 원문]\n${lines}`;
 
   try {
-    const { args } = await callGemini(GEMINI_API_KEY, TELEGRAM_SPLIT_TOOL, prompt, 16000);
+    const { args } = await callGemini(GEMINI_API_KEY, TELEGRAM_SPLIT_TOOL, prompt, MAX_TOKENS);
     if (!args || !Array.isArray(args.splits)) return items;
 
     const splitMap = new Map(); // 1-based index -> stories[]
@@ -750,9 +914,10 @@ ${newLines}
 
 [분류/병합 규칙]
 - [신규 헤드라인] 전체(${items.length}건)가 빠짐없이, 정확히 하나의 update에 포함되어야 함 — 하나도 빠뜨리지 말고, 같은 번호를 두 update에 중복으로 넣지도 말 것
-- 클러스터링 기준: 특정 회사 고유 이벤트(그 회사만의 계약/실적/투자/공장 소식 등)는 그 회사명 단위로 클러스터링. 여러 회사에 걸친 섹터/산업 전반 흐름(특정 회사 하나로 좁혀지지 않는 공급망/수요/가격 동향 등)은 섹터/테마명 단위로 클러스터링
-- 매우 중요: 같은 회사(또는 같은 섹터/테마) + 같은 사건(같은 뉴스, 같은 발표, 같은 리포트)이면 반드시 하나의 클러스터로 합칠 것 — 같은 회사의 같은 사건을 별도의 새 클러스터 여러 개로 쪼개서 만들지 말 것. 단, 같은 회사라도 사건 자체가 다르면(예: 인사 이슈와 신규 계약은 별개 사건) 절대 하나로 합치지 말고 각각 별도 클러스터로 유지
-- existing_cluster_ref: 위 [오늘 진행 중인 클러스터] 목록에서 같은 회사(또는 같은 섹터/테마) + 같은 사건인 번호. 해당하는 게 없으면 0
+- 가장 중요한 규칙: update 하나 = 사건 하나. headline·note·facts는 그 사건 하나에 대한 것만 쓸 것. 제목에 없는 다른 얘기가 note나 facts에 섞이면 안 됨
+- 같은 사건(같은 뉴스, 같은 발표, 같은 리포트의 같은 내용 — 여러 채널이 퍼 나른 것 포함)을 다룬 글은 하나로 합칠 것
+- 같은 회사·섹터·테마·인물·증권사라는 이유만으로는 절대 합치지 말 것(예: 같은 회사의 실적과 계약, 같은 증권사의 다른 보고서, "AI" 얘기라는 공통점뿐인 글들은 전부 따로). 헷갈리면 따로
+- existing_cluster_ref: 위 [오늘 진행 중인 클러스터] 목록에서 바로 그 사건인 번호. 회사·섹터만 같으면 0. 해당하는 게 없으면 0
 
 [targets 규칙 — 절대 비워두지 말 것]
 - targets는 반드시 최소 1개 이상 채워야 함 — 빈 배열 금지.
@@ -850,8 +1015,15 @@ ${STYLE_RULES}`;
         return existingGroups.get(clusterRow.id);
       }
 
+      // 제목과 글이 같은 사건인지 따질 때 쓰는 글(제목 + 본문)과 말의 무게
+      const itemText = it => `${it.title || ""} ${String(it.summary || "").slice(0, SPLIT_TEXT_CHARS)}`;
+      const weight = storyWeigher([...items.map(itemText), ...existingClusters.map(c => c.headline)]);
+      const asMember = i => ({ key: i, url: items[i - 1].url, title: items[i - 1].title, text: itemText(items[i - 1]) });
+      // 떼어 낸 글: 혼자 카드가 되고, 다시 보기가 제목·중요도·설명을 새로 매김
+      const loneEntry = (i, facts = []) => ({ idxList: [i], headline: items[i - 1].title, targets: [], impact: "low", note: "", facts, review: true });
+
       for (const u of toolArgs.updates) {
-        const idxList = Array.isArray(u.indices)
+        let idxList = Array.isArray(u.indices)
           ? u.indices.filter(i => Number.isInteger(i) && i >= 1 && i <= items.length && !seen.has(i))
           : [];
         if (!idxList.length) continue;
@@ -861,16 +1033,35 @@ ${STYLE_RULES}`;
         // 왜 그 중요도인지 한마디(2026-11-28 추가) — 화면 카드의 중요도 옆에 작게 보여줘서, 기준이 틀렸을 때 바로 알아볼 수 있게 함
         const reason = typeof u.impact_reason === "string" ? u.impact_reason.replace(/\s+/g, " ").trim().slice(0, 30) : "";
         const targets = Array.isArray(u.targets) ? u.targets.filter(Boolean) : [];
-        const note = typeof u.note === "string" ? u.note.trim() : "";
-        const facts = cleanFacts(u.facts);
+        let note = typeof u.note === "string" ? u.note.trim() : "";
+        let facts = cleanFacts(u.facts);
+        const ref = Number.isInteger(u.existing_cluster_ref) ? u.existing_cluster_ref : 0;
+        const refOriginMatches = ref >= 1 && ref <= existingClusters.length
+          && clusterOrigin(existingClusters[ref - 1]) === idxListOrigin(idxList, items);
+        const junk = !refOriginMatches && isJunkBucket(u.headline) && idxList.length > 1;
+        // 제목(기존 카드 제목 또는 새 제목)과 다른 사건인 글은 떼어 냄
+        let dropped = 0;
+        if (!junk && (refOriginMatches || idxList.length > 1)) {
+          const card = refOriginMatches ? existingClusters[ref - 1] : null;
+          const members = idxList.map(asMember);
+          const group = card && existingGroups.get(card.id);
+          const taken = card ? urlTitles([...(card.sources || []), ...(group ? group.idxList.map(i => items[i - 1]) : [])]) : new Map();
+          const { keep, drop } = partitionStory(card ? card.headline : String(u.headline || ""), members, weight, { taken, keepOne: !card });
+          if (drop.length) {
+            const keptKeys = new Set(keep.map(m => m.key));
+            for (const m of drop) newEntries.push(loneEntry(m.key, ownLines(facts, members, new Set([m.key]), weight)));
+            facts = ownLines(facts, members, keptKeys, weight);
+            note = ownLines(noteLines(note), members, keptKeys, weight).join("\n");
+            idxList = keep.map(m => m.key);
+            dropped = drop.length;
+            if (!idxList.length) continue;
+          }
+        }
         // (2026-11-28) "높음"은 구체적 숫자·사실이 있어야 함(기준에 적힌 조건). 가벼운 모델이 명언·잡담 글을 "높음"으로
         // 올린 적이 있어서, 숫자·사실 목록이 비어 있으면 코드에서 "중간"으로 내림
         if (impact === "high" && !facts.length) impact = "medium";
         const score = cleanScore(u.importance_score, impact, facts.length);
-        const ref = Number.isInteger(u.existing_cluster_ref) ? u.existing_cluster_ref : 0;
 
-        const refOriginMatches = ref >= 1 && ref <= existingClusters.length
-        && clusterOrigin(existingClusters[ref - 1]) === idxListOrigin(idxList, items);
       if (refOriginMatches) {
           const g = getOrCreateGroup(existingClusters[ref - 1]);
           g.idxList.push(...idxList);
@@ -880,11 +1071,12 @@ ${STYLE_RULES}`;
           g.impacts.push(impact);
           if (reason && IMPACT_RANK[impact] >= IMPACT_RANK[g.reasonImpact || "low"]) { g.reason = reason; g.reasonImpact = impact; }
           g.score = Math.max(g.score || 0, score);
-        } else if (isJunkBucket(u.headline) && idxList.length > 1) {
+        } else if (junk) {
           // 관련 없는 글을 한 통에 몰아넣으려 한 것 → 글 하나씩 따로(설명은 섞여 있어서 못 씀. 원문은 화면에서 바로 열어 볼 수 있음)
           for (const i of idxList) newEntries.push({ idxList: [i], headline: items[i - 1].title, targets: [], impact: "low", note: "", facts: [] });
         } else {
-          newEntries.push({ idxList, headline: u.headline, targets, impact, note, facts, reason, score });
+          // 섞여 있던 것을 떼어 냈으면 점수·이유는 믿을 수 없어서 다시 보게 함
+          newEntries.push({ idxList, headline: u.headline, targets, impact, note, facts, reason, score, review: dropped > 0 });
         }
       }
 
@@ -899,7 +1091,8 @@ ${STYLE_RULES}`;
       //     두 개 이상의 새 클러스터로 쪼갰으면 여기서 하나로 합침
       const mergedNewEntries = [];
       for (const entry of newEntries) {
-        const match = (() => { const entryOrigin = idxListOrigin(entry.idxList, items); return mergedNewEntries.find(m => idxListOrigin(m.idxList, items) === entryOrigin && isLikelyDuplicate(m.targets, m.headline, entry.targets, entry.headline)); })();
+        const match = (() => { const entryOrigin = idxListOrigin(entry.idxList, items); return mergedNewEntries.find(m => idxListOrigin(m.idxList, items) === entryOrigin && isLikelyDuplicate(m.targets, m.headline, entry.targets, entry.headline)
+          && !clashesSamePost(urlTitles(m.idxList.map(i => items[i - 1])), entry.idxList, items)); })();
         if (match) {
           match.idxList.push(...entry.idxList);
           entry.targets.forEach(t => { if (!match.targets.includes(t)) match.targets.push(t); });
@@ -926,10 +1119,12 @@ ${STYLE_RULES}`;
     const entryOrigin = idxListOrigin(entry.idxList, items);
         let target = null;
         for (const g of existingGroups.values()) {
-          if (clusterOrigin(g.current) === entryOrigin && isLikelyDuplicate(g.current.targets, g.current.headline, entry.targets, entry.headline)) { target = g; break; }
+          if (clusterOrigin(g.current) === entryOrigin && isLikelyDuplicate(g.current.targets, g.current.headline, entry.targets, entry.headline)
+            && !clashesSamePost(urlTitles([...(g.current.sources || []), ...g.idxList.map(i => items[i - 1])]), entry.idxList, items)) { target = g; break; }
         }
         if (!target) {
-          const fullMatch = allTodayClusters.find(c => clusterOrigin(c) === entryOrigin && isLikelyDuplicate(c.targets, c.headline, entry.targets, entry.headline));
+          const fullMatch = allTodayClusters.find(c => clusterOrigin(c) === entryOrigin && isLikelyDuplicate(c.targets, c.headline, entry.targets, entry.headline)
+            && !clashesSamePost(urlTitles(c.sources), entry.idxList, items));
           if (fullMatch) target = getOrCreateGroup(fullMatch);
         }
         if (target) {
@@ -949,7 +1144,7 @@ ${STYLE_RULES}`;
       const toSource = (i) => {
         const it = items[i - 1];
         return { title: it.title, url: it.url, source: it.source, published_at: it.published_at, category: it.category, run_at: runAtIso,
-          ...(it._piece ? { detail: String(it.summary || "").slice(0, 800) } : {}) };
+          ...(it._piece ? { detail: String(it.summary || "").slice(0, 1500) } : {}) };
       };
 
       // 기존 클러스터 갱신 (LLM이 직접 매칭한 것 + 중복 방지 안전장치가 재배정한 것 전부 포함)
@@ -1011,7 +1206,7 @@ ${STYLE_RULES}`;
             targets,
             why: e.note,
             sources,
-            updates: [{ at: createdAt.toISOString(), note: e.note || "새로 감지됨", ...(e.facts.length ? { facts: e.facts } : {}), ...(e.reason ? { reason: e.reason } : {}), ...(e.score ? { score: e.score } : {}), style: STYLE_VERSION, run_at: runAtIso }],
+            updates: [{ at: createdAt.toISOString(), note: e.note || "새로 감지됨", ...(e.facts.length ? { facts: e.facts } : {}), ...(e.reason ? { reason: e.reason } : {}), ...(e.score && !e.review ? { score: e.score } : {}), ...(e.review ? { needs_review: true } : { style: STYLE_VERSION }), run_at: runAtIso }],
             created_at: createdAt.toISOString(),
             updated_at: createdAt.toISOString(),
           };
@@ -1099,7 +1294,7 @@ ${STYLE_RULES}`;
 // 원문과 함께 AI에게 다시 보여주고, 중요도·이유·설명·숫자 목록을 새로 받아 저장함. 한 번 본 카드는 reason이 붙어서 다시 안 봄
 // (AI가 빠뜨린 카드도 "다시 봄"으로 표시해서 같은 카드를 끝없이 다시 보지 않게 함). 다 보고 나면 이 단계는 할 일이 없어서 그냥 지나감.
 // 카드 순서가 흔들리지 않게 updated_at은 안 바꿈.
-const RESCORE_BATCH = 15;
+const RESCORE_BATCH = 20;
 const RESCORE_SOURCE_CHARS = 700;  // 카드 하나당 보여줄 원문 길이(글 하나)
 const RESCORE_SOURCES = 2;         // 카드 하나당 보여줄 원문 수(최근 것부터)
 
@@ -1119,6 +1314,7 @@ const RESCORE_TOOL = {
             impact: { type: "string", enum: ["high", "medium", "low"] },
             impact_reason: { type: "string", description: "왜 이 중요도인지 10자 안팎 한마디(예: \"전망치 변경\", \"판도 이벤트\", \"새 의견+숫자\", \"실적·추정치 변경\", \"가격·수급 변화\", \"새 의견(숫자 없음)\", \"개별 회사 소식\", \"반복\", \"잡담\", \"시황 중계\", \"홍보\")" },
             importance_score: { type: "integer", description: "중요도 점수 1~10(정수). 화면 맨 위 '지금 중요한 것'은 이 점수가 높은 순으로 몇 개만 보여주므로 엄격하게 매길 것 — 하루에 9~10점은 많아야 한두 건. 10~9: 산업 전체의 전망치·판도가 실제로 바뀌는 일이고 원문에 그걸 보여주는 구체적 숫자가 있음(시장 전망치 대폭 상향·하향, 대형 규제·관세, 업계 대표 회사의 실적 충격, 수급을 바꾸는 대형 계약·증설). 8: 숫자로 뒷받침된 새로운 의견이거나 한 산업에 뚜렷한 영향을 주는 이벤트. 7~6: 새 정보지만 파급이 한 회사에 그치거나 숫자 근거가 약함. 5~4: 이미 알려진 흐름의 재확인. 3~1: 반복·시황 중계·잡담·홍보. 숫자나 구체적 사실이 없으면 6점을 넘기지 말 것" },
+            targets: { type: "array", items: { type: "string" }, description: "이 카드의 사건에 관련된 회사명·산업명. 첫 번째가 가장 대표하는 좁고 구체적인 주체" },
             note: { type: "string", description: "무슨 내용인지 1~3문장. 한글로 작성(한자 금지), 숫자는 아라비아 숫자, 영어 이름·단위는 원문 표기 그대로" },
             facts: { type: "array", items: { type: "string" }, description: "원문에 나온 숫자·구체적 사실을 한 줄에 하나씩 전부. 표기는 원문 그대로. 없으면 빈 배열" },
           },
@@ -1172,10 +1368,13 @@ function isRawTitle(c) {
 
 async function rescoreOldClusters(sb, apiKey) {
   const todayKey = kstDayKey(new Date());
-  const { data: rows, error } = await sb.from("clusters")
-    .select("id, headline, impact, targets, why, sources, updates, updated_at")
-    .eq("day_key", todayKey).order("updated_at", { ascending: false });
+  const yesterdayKey = kstDayKey(new Date(Date.now() - 24 * 3600e3));
+  const { data: allRows, error } = await sb.from("clusters")
+    .select("id, day_key, headline, impact, targets, why, sources, updates, updated_at")
+    .in("day_key", [todayKey, yesterdayKey]).order("updated_at", { ascending: false });
   if (error) throw error;
+  const needsReview = c => (c.updates || []).some(u => u && u.needs_review);
+  const rows = (allRows || []).filter(c => c.day_key === todayKey || needsReview(c)); // 어제 것은 떼어 낸 카드만
   // "높음"인데 숫자·사실이 어느 이력에도 없는 카드는 바로 "중간"으로(AI 호출 없음)
   for (const c of rows || []) {
     if (c.impact !== "high" || (c.updates || []).some(u => u && Array.isArray(u.facts) && u.facts.length)) continue;
@@ -1190,8 +1389,8 @@ async function rescoreOldClusters(sb, apiKey) {
   const newStyle = c => (c.updates || []).some(u => u && u.style === STYLE_VERSION); // 새 문체 규칙으로 쓴 적 있는 카드
   // 제목이 "날것"(링크 주소, 원문 첫 줄을 그대로 자른 것)인 카드는 제목을 한 번 새로 짓게 함(retitled 표시로 한 번만)
   const needsTitle = c => isRawTitle(c) && !(c.updates || []).some(u => u && u.retitled);
-  const pending = (rows || []).filter(c => !seenNew(c) || !hasScore(c) || !newStyle(c) || needsTitle(c))
-    .sort((a, b) => IMPACT_RANK[b.impact] - IMPACT_RANK[a.impact]).slice(0, RESCORE_BATCH);
+  const pending = (rows || []).filter(c => needsReview(c) || !seenNew(c) || !hasScore(c) || !newStyle(c) || needsTitle(c))
+    .sort((a, b) => (needsReview(b) - needsReview(a)) || (IMPACT_RANK[b.impact] - IMPACT_RANK[a.impact])).slice(0, RESCORE_BATCH);
   if (!pending.length) return 0;
 
   // 카드마다 최근 원문 몇 개를 같이 보여줌(옛 "낮음" 카드는 설명이 아예 없어서 원문이 있어야 판단할 수 있음)
@@ -1270,7 +1469,7 @@ ${cardLines}`;
       ? r.impact_reason.replace(/\s+/g, " ").trim().slice(0, 30) : "다시 봄";
     const hadFacts = facts.length || (c.updates || []).some(u => u && Array.isArray(u.facts) && u.facts.length);
     const score = cleanScore(r && r.importance_score, impact, hadFacts ? 1 : 0);
-    const updates = [...(c.updates || []), { at: c.updated_at, note, ...(facts.length ? { facts } : {}), reason, score, style: STYLE_VERSION, run_at: runAtIso, rescored: true,
+    const updates = [...(c.updates || []).map(({ needs_review, ...u }) => u), { at: c.updated_at, note, ...(facts.length ? { facts } : {}), reason, score, style: STYLE_VERSION, run_at: runAtIso, rescored: true,
       ...(rawIds.has(c.id) ? { retitled: true } : {}) }];
     const newHead = r && typeof r.headline === "string" ? r.headline.replace(/\s+/g, " ").trim() : "";
     // 새 제목은 지금 제목과 닮았을 때만 받음(표기·말투만 고친 것). 주제가 바뀐 제목은 버림
@@ -1283,7 +1482,9 @@ ${cardLines}`;
     } else if (okHead && headlineSimilarity(newHead, c.headline) >= 0.3) {
       headline = newHead;
     }
-    const { error: upErr } = await sb.from("clusters").update({ impact, headline, why: note || c.why, updates }).eq("id", c.id);
+    const newTargets = r && Array.isArray(r.targets) ? r.targets.filter(t => typeof t === "string" && t.trim()).slice(0, 6) : [];
+    const retag = newTargets.length && (needsReview(c) || !(c.targets || []).length);
+    const { error: upErr } = await sb.from("clusters").update({ impact, headline, why: note || c.why, updates, ...(retag ? { targets: newTargets } : {}) }).eq("id", c.id);
     if (upErr) throw upErr;
     if (impact !== c.impact) changed++;
   }
@@ -1339,12 +1540,16 @@ export default async function handler(req, res) {
   }
 
   // summarizeCore의 응답을 가로채서 잠금 해제 메모로 남김(화면 상단 "자동 요약" 표시에 쓰임)
-  let code = 200, body = {}, rescored = 0;
+  let code = 200, body = {}, rescored = 0, unbundled = 0;
   const capture = { status(c) { code = c; return capture; }, json(j) { body = j; } };
   try {
     modelCandidates = null; modelDb = sb; lastModelUsed = "";
     await summarizeCore(req, capture, sb, GEMINI_API_KEY);
     // 새 글 정리가 밀려 있지 않을 때만 옛 카드를 한 묶음 다시 봄. 여기서 실패해도 새 글 정리 결과에는 영향 없게 따로 감쌈
+    if (code === 200) {
+      try { unbundled = await unbundleClusters(sb); }
+      catch (err) { console.error("묶인 카드 풀기 실패(무시):", err.message); }
+    }
     if (code === 200 && !body.has_more_backlog) {
       try { rescored = await rescoreOldClusters(sb, GEMINI_API_KEY); }
       catch (err) { console.error("옛 카드 다시 보기 실패(무시):", err.message); }
@@ -1353,7 +1558,7 @@ export default async function handler(req, res) {
     code = 500; body = { error: String(err.message || err) };
   }
   const note = code !== 200 ? `오류: ${body.error || code}`
-    : body.skipped ? (rescored ? `새 글 없음 · 옛 카드 ${rescored}개 다시 봄` : "새 글 없음")
+    : body.skipped ? (rescored ? `새 글 없음 · 옛 카드 ${rescored}개 다시 봄` : "새 글 없음") + (unbundled ? ` · 묶인 글 ${unbundled}개 분리` : "")
     : `${body.item_count}건 정리(새 카드 ${body.new_clusters}개, 갱신 ${body.updated_clusters}개)` + (body.has_more_backlog ? " · 밀린 것 남음" : "") + (lastModelUsed ? ` · ${lastModelUsed}` : "");
   await releaseLock(sb, note);
   res.status(code).json(body);

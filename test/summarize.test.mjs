@@ -9,7 +9,7 @@ mock.module("@supabase/supabase-js", { namedExports: { createClient: () => db.cl
 process.env.SUPABASE_URL = "x"; process.env.SUPABASE_SERVICE_KEY = "x"; process.env.GEMINI_API_KEY = "x";
 const realSetTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (fn) => realSetTimeout(fn, 0); // 재시도 대기 시간 없이 바로
-const { default: handler } = await import("../api/summarize.js");
+const { default: handler, unbundleClusters } = await import("../api/summarize.js");
 
 // 가짜 Gemini: script 배열에 "이번 호출은 이렇게 답해라"를 순서대로 넣어 둠(없으면 정상 응답)
 let script = [];
@@ -163,13 +163,13 @@ function answerWith(makeUpdates) {
 }
 
 test("AI가 준 숫자·사실 목록을 카드에 저장하고, 같은 카드에 글이 더 붙으면 이력으로 쌓임", async () => {
-  db.DB.items.push(tgItem(1, microIso(NOW - 120e3)));
+  db.DB.items.push(tgItem(1, microIso(NOW - 120e3), { summary: "메이투안 3분기 실적 발표" }));
   answerWith(() => [{ indices: [1], existing_cluster_ref: 0, headline: "메이투안 3분기 실적", impact: "high", impact_reason: "실적·추정치 변경", targets: ["메이투안"],
     note: "[BEAT]\n매출 예상 상회", facts: ["• 매출 1,155.6억위안(+21.6% YoY)", "매출 1,155.6억위안(+21.6% YoY)", "조정 순이익 18.5억위안 vs. 예상 22억위안", 42] }]);
   await press(false);
   assert.deepEqual(db.DB.clusters[0].updates[0].facts, ["매출 1,155.6억위안(+21.6% YoY)", "조정 순이익 18.5억위안 vs. 예상 22억위안"], "앞 기호·겹치는 줄·글자가 아닌 값은 정리됨");
 
-  db.DB.items.push(tgItem(2, microIso(NOW - 60e3)));
+  db.DB.items.push(tgItem(2, microIso(NOW - 60e3), { summary: "메이투안 3분기 실적 추가: 핵심 로컬 커머스 영업이익률 7.3%" }));
   answerWith(() => [{ indices: [1], existing_cluster_ref: 1, headline: "", impact: "medium", impact_reason: "실적·추정치 변경", targets: ["메이투안"], note: "", facts: ["핵심 로컬 커머스 영업이익률 7.3%"] }]);
   await press(true);
   assert.equal(db.DB.clusters.length, 1);
@@ -285,4 +285,70 @@ test("모음 글 조각 카드를 다시 볼 때 글 전체가 아니라 카드 
   const p = rescorePrompts[0];
   assert.match(p, /피디엄 인수를 추진함/);
   assert.ok(!p.includes("유나이티드 피델리티"), "같은 글의 다른 뉴스는 안 보여줌");
+});
+
+// ── 2026-11-29 추가: 카드 하나 = 사건 하나 ──
+test("AI가 다른 사건을 한 카드로 묶어 오면 따로 떼어 내고, 설명·숫자도 각자 카드로 나눔", async () => {
+  db.DB.items.push(tgItem(1, microIso(NOW - 60e3), { title: "S&P 프랑스 신용등급 전망 하향", summary: "S&P가 프랑스 A+ 신용등급 전망을 부정적으로 하향함. 재정적자 5.4%" }));
+  db.DB.items.push(tgItem(2, microIso(NOW - 60e3), { title: "골드만삭스 D램 공급 부족률 전망 하향", summary: "골드만삭스가 2028년 D램 공급 부족률 전망을 3.9%에서 1.2%로 낮춤" }));
+  answerWith(() => [{ indices: [1, 2], existing_cluster_ref: 0, headline: "골드만삭스, 2028년 D램 공급 부족률 전망 하향", impact: "high", impact_reason: "전망치 변경", importance_score: 9, targets: ["골드만삭스"],
+    note: "골드만삭스가 D램 공급 부족률 전망을 낮춤\nS&P가 프랑스 신용등급 전망을 부정적으로 하향함", facts: ["D램 공급 부족률 전망 3.9% → 1.2%", "프랑스 재정적자 5.4%"] }]);
+  await press(false);
+  assert.equal(db.DB.clusters.length, 2);
+  const gs = db.DB.clusters.find(c => c.headline.startsWith("골드만삭스"));
+  const fr = db.DB.clusters.find(c => c !== gs);
+  assert.deepEqual(gs.sources.map(s => s.url), ["https://t.me/ch/0002"]);
+  assert.deepEqual(gs.updates[0].facts, ["D램 공급 부족률 전망 3.9% → 1.2%"]);
+  assert.ok(!gs.why.includes("프랑스"));
+  assert.equal(fr.headline, "S&P 프랑스 신용등급 전망 하향", "떼어 낸 글은 자기 제목");
+  assert.deepEqual(fr.updates[0].facts, ["프랑스 재정적자 5.4%"]);
+});
+
+test("한 원문에서 쪼갠 서로 다른 조각은 AI가 묶어 와도 같은 카드에 안 넣음", async () => {
+  const url = "https://t.me/ch/0001";
+  db.DB.items.push(tgItem(1, microIso(NOW - 60e3), { summary: "삼성전자 로봇 투자 소식과 삼성전자 배당 소식을 한 번에 정리. ".repeat(10) }));
+  const prev = globalThis.fetch;
+  globalThis.fetch = async (u, opt) => {
+    if (opt && opt.body && JSON.parse(opt.body).tools[0].functionDeclarations[0].name === "split_telegram_digests") {
+      globalThis.fetch = prev;
+      return geminiOk({ __name: "split_telegram_digests", splits: [{ index: 1, stories: [
+        { headline: "삼성전자 로봇 1만 대 투입", detail: "삼성전자가 반도체 공장에 로봇 1만 대 투입 계획" },
+        { headline: "삼성전자 30조원 배당", detail: "삼성전자가 30조원 배당 계획" }] }] });
+    }
+    return prev(u, opt);
+  };
+  const splitFetch = globalThis.fetch;
+  globalThis.fetch = async (u, opt) => {
+    if (opt && opt.body && JSON.parse(opt.body).tools[0].functionDeclarations[0].name === "emit_updates")
+      return geminiOk({ __name: "emit_updates", updates: [{ indices: [1, 2], existing_cluster_ref: 0, headline: "삼성전자 로봇 1만 대 투입 및 30조원 배당", impact: "medium", targets: ["삼성전자"], note: "", facts: [] }] });
+    return splitFetch(u, opt);
+  };
+  try { await press(false); } finally { globalThis.fetch = prev; }
+  assert.equal(db.DB.clusters.length, 2);
+  assert.ok(db.DB.clusters.every(c => c.sources.length === 1 && c.sources[0].url === url));
+});
+
+test("이미 묶여 버린 카드는 제목과 다른 글을 떼어 내고, 떼어 낸 카드는 다시 보게 표시함. 두 번 하지 않음", async () => {
+  const today = new Date(NOW + 9 * 3600e3).toISOString().slice(0, 10);
+  const at = "2026-01-01T00:00:00.000Z";
+  db.DB.items.push(tgItem(1, microIso(NOW - 3600e3), { summary: "골드만삭스가 2028년 D램 공급 부족률 전망을 1.2%로 낮춤" }));
+  db.DB.items.push(tgItem(2, microIso(NOW - 3600e3), { summary: "S&P가 프랑스 신용등급 전망을 부정적으로 하향함" }));
+  const src = (i, title) => ({ title, url: `https://t.me/ch/000${i}`, source: "텔레그램: ch", published_at: at });
+  db.DB.clusters.push({ id: 800, day_key: today, headline: "골드만삭스, 2028년 D램 공급 부족률 전망 하향", impact: "high", targets: ["골드만삭스", "프랑스 신용등급"], why: "섞인 설명",
+    sources: [src(1, "골드만삭스 D램 전망"), src(2, "S&P 프랑스 신용등급 전망 하향")],
+    updates: [{ at, note: "골드만삭스가 D램 공급 부족률 전망을 낮춤\nS&P가 프랑스 신용등급 전망을 하향함", facts: ["D램 공급 부족률 1.2%", "프랑스 신용등급 전망 부정적"], reason: "전망치 변경", score: 9, style: 5 }],
+    created_at: at, updated_at: at });
+  const n = await unbundleClusters(db.client);
+  assert.equal(n, 1);
+  const kept = db.DB.clusters.find(c => c.id === 800);
+  assert.equal(kept.sources.length, 1);
+  assert.deepEqual(kept.updates[0].facts, ["D램 공급 부족률 1.2%"]);
+  assert.deepEqual(kept.targets, ["골드만삭스"]);
+  assert.ok(!kept.why.includes("프랑스"));
+  assert.equal(kept.updates[0].score, undefined);
+  assert.equal(kept.updates[0].needs_review, true);
+  const moved = db.DB.clusters.find(c => c.id !== 800);
+  assert.equal(moved.headline, "S&P 프랑스 신용등급 전망 하향");
+  assert.equal(moved.updates[0].needs_review, true);
+  assert.equal(await unbundleClusters(db.client), 0);
 });
