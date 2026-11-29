@@ -8,6 +8,9 @@
     "api/poll.js": {
       "maxDuration": 120
     },
+    "api/admin.js": {
+      "maxDuration": 30
+    },
     "api/tick.js": {
       "maxDuration": 300
     }

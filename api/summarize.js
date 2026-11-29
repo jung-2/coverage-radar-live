@@ -932,7 +932,7 @@ ${newLines}
 - headline은 existing_cluster_ref가 0일 때만 채울 것 — 새 클러스터의 핵심을 담은 새 한 줄 제목. 회사 단위면 회사명으로 시작, 섹터 단위면 섹터/테마명으로 시작. 원문 헤드라인을 그대로 복사하지 말고 새로 정리해서 쓸 것. 한글로 작성(한자 금지). 단 숫자는 아라비아 숫자 그대로, 영어 회사명·제품명·단위는 원문 표기 그대로 둘 것
 
 [impact 규칙]
-${IMPACT_RULES}
+${IMPACT_RULES}${feedbackText}
 
 [note 작성 규칙 — 매우 중요, 아래 형식을 반드시 지킬 것]
 note는 모든 클러스터에서 채움. impact가 low면 무슨 내용인지 한 줄이면 됨. medium/high는 아래 세 유형 중 해당하는 형식을 따르고, 유형마다 줄바꿈(\\n)으로 항목을 구분할 것:
@@ -1441,7 +1441,7 @@ async function rescoreOldClusters(sb, apiKey) {
 매우 중요: 카드마다 "제목"이 그 카드의 주제다(제목이 "아직 없음"인 카드는 원문이 주제이고, headline을 "주어 + 무슨 일 + 핵심 숫자"로 새로 지을 것). note·facts·headline은 반드시 그 제목의 주제에 대해서만 쓸 것. 원문에 다른 뉴스가 섞여 있어도 제목과 상관없는 내용은 전부 무시하고, 다른 주제로 바꿔 쓰지 말 것. "여러 뉴스를 모은 브리핑임" 같은 글 자체에 대한 설명은 금지.
 
 [impact 규칙]
-${IMPACT_RULES}
+${IMPACT_RULES}${feedbackText}
 
 [글쓰기 규칙]
 - note: 무슨 내용인지. 원문에 없는 내용을 지어내지 말 것. 쓰는 법은 아래 문체 규칙
@@ -1511,6 +1511,137 @@ ${cardLines}`;
   return pending.length;
 }
 
+// ── 사용자 표시(▲/▼)를 AI에게 예시로 보여주기(2026-11-29 추가) ─────────────────
+// 사용자: "내가 필요로 하는 내용이 더 위로 잘 올라오게". 화면의 ▲(더 중요)/▼(덜 중요)는 /api/admin이 카드 updates에
+// {feedback:"up"|"down"}으로 남김. 최근 14일 표시 중 최근 것부터 몇 개씩을 모든 점수 매기기 프롬프트에 "이 사람의 실제 기준"으로 붙임.
+const FEEDBACK_DAYS = 14;
+const FEEDBACK_EXAMPLES = 12; // 위·아래 각각
+let feedbackText = "";
+const aiScoreOf = c => Math.max(0, ...(c.updates || []).filter(u => u && !u.feedback).map(u => u.score || 0));
+async function loadFeedback(sb) {
+  const since = new Date(Date.now() - FEEDBACK_DAYS * 864e5).toISOString();
+  const pick = async vote => {
+    const { data, error } = await sb.from("clusters").select("headline, updates, updated_at")
+      .gte("updated_at", since).contains("updates", [{ feedback: vote }]).order("updated_at", { ascending: false }).limit(FEEDBACK_EXAMPLES);
+    if (error) throw error;
+    return data || [];
+  };
+  try {
+    const [up, down] = await Promise.all([pick("up"), pick("down")]);
+    if (!up.length && !down.length) return "";
+    const line = c => `  · "${String(c.headline).slice(0, 90)}" (AI가 준 점수 ${aiScoreOf(c) || "?"}점)`;
+    return `\n\n[사용자가 직접 고친 예시 — 이 사람의 실제 기준. 가장 믿을 만한 기준이니 비슷한 글은 이 방향으로 매길 것]` +
+      (up.length ? `\n- "더 중요하다"고 표시한 것(이런 글은 점수를 더 높게):\n${up.map(line).join("\n")}` : "") +
+      (down.length ? `\n- "덜 중요하다"고 표시한 것(이런 글은 점수를 더 낮게):\n${down.map(line).join("\n")}` : "");
+  } catch (err) {
+    console.error("사용자 표시 읽기 실패(무시):", err.message);
+    return "";
+  }
+}
+
+// ── 상위 후보 한 번 더 검사(2026-11-29 추가) ─────────────────────────────
+// 가벼운 모델이 점수를 후하게 줘서 "지금 중요한 것"에 반복·단순 의견이 올라왔음. 오늘 카드 중 높음 + 8점 이상만(하루 십여 개)
+// 엄격한 검사관 역할로 다시 보게 함: 숫자가 실제로 바뀌었나 / 이미 나온 얘기의 반복인가 / 숫자 없는 의견인가.
+// 결과는 updates에 {verified:true, score}로 남기고, 화면은 마지막 검사 점수(그 뒤에 새 글로 붙은 점수가 있으면 그것과 큰 쪽)를 씀.
+// 카드에 새 점수가 붙으면(새 글·다시 보기) 다시 검사함.
+const VERIFY_BATCH = 10;
+const VERIFY_MIN_SCORE = 8;
+const VERIFY_TOOL = {
+  name: "verify_top_cards",
+  description: "중요도 상위 후보 카드를 엄격하게 다시 검사해서 카드마다 결과를 반환한다. 받은 카드 전부를 빠짐없이 반환할 것.",
+  input_schema: {
+    type: "object",
+    properties: {
+      cards: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            index: { type: "integer", description: "[카드] 목록의 번호" },
+            number_changed: { type: "boolean", description: "전망치·추정치·가격·실적·계획 같은 숫자가 실제로 '이전 → 이후'로 바뀌었거나 처음 나온 구체적 숫자가 있는가" },
+            big_event: { type: "boolean", description: "규제·관세·판결·대형 계약·M&A·공급 차질처럼 산업 판도를 바꿀 사건인가" },
+            repeat: { type: "boolean", description: "이미 알려진 얘기를 다시 전한 것(재전달·정리·요약 영상 등)인가" },
+            opinion_only: { type: "boolean", description: "근거 숫자 없이 의견·전망·감상만 있는가" },
+            score: { type: "integer", description: "검사 후 최종 점수 1~10. 10~9: 산업 전체의 숫자·판도가 실제로 바뀌고 그 숫자가 원문에 있음. 8: 숫자로 뒷받침된 새 의견이나 한 산업에 뚜렷한 영향. 7 이하: 그보다 약함" },
+            reason: { type: "string", description: "판정 이유 한마디(15자 안팎)" },
+          },
+          required: ["index", "number_changed", "big_event", "repeat", "opinion_only", "score", "reason"],
+        },
+      },
+    },
+    required: ["cards"],
+  },
+};
+function lastVerifiedIdx(c) {
+  const ups = c.updates || [];
+  for (let i = ups.length - 1; i >= 0; i--) if (ups[i] && ups[i].verified) return i;
+  return -1;
+}
+export async function verifyTopCards(sb, apiKey) {
+  const todayKey = kstDayKey(new Date());
+  const { data: rows, error } = await sb.from("clusters")
+    .select("id, headline, impact, why, sources, updates, updated_at").eq("day_key", todayKey).eq("impact", "high");
+  if (error) throw error;
+  const needs = c => {
+    const ups = c.updates || [];
+    const v = lastVerifiedIdx(c);
+    const after = ups.slice(v + 1).filter(u => u && !u.feedback && typeof u.score === "number");
+    return after.length && Math.max(...after.map(u => u.score)) >= VERIFY_MIN_SCORE;
+  };
+  const pending = (rows || []).filter(needs).sort((a, b) => aiScoreOf(b) - aiScoreOf(a)).slice(0, VERIFY_BATCH);
+  if (!pending.length) return 0;
+  const urls = [...new Set(pending.flatMap(c => (c.sources || []).slice(0, 2).map(s => s.url)).filter(Boolean))];
+  const textByUrl = new Map();
+  if (urls.length) {
+    const { data: its, error: itErr } = await sb.from("items").select("url, title, summary").in("url", urls);
+    if (itErr) throw itErr;
+    for (const it of its || []) textByUrl.set(it.url, { title: String(it.title || ""), text: String(it.summary || it.title || "").replace(/\s+/g, " ").trim() });
+  }
+  const cardLines = pending.map((c, i) => {
+    const last = [...(c.updates || [])].reverse().find(u => u && String(u.note || "").trim());
+    const facts = [...new Set((c.updates || []).flatMap(u => (u && u.facts) || []))].slice(0, 12);
+    const srcs = (c.sources || []).slice(0, 2).map(s => `   원문: ${sourceTextFor(s, textByUrl.get(s.url)).slice(0, 600)}`).join("\n");
+    return `${i + 1}. 제목: ${c.headline} (지금 점수 ${aiScoreOf(c)}점, 다룬 채널 ${new Set((c.sources || []).map(s => s.source)).size}곳)\n` +
+      `   설명: ${String((last && last.note) || c.why || "").replace(/\s+/g, " ").slice(0, 300)}\n` +
+      (facts.length ? `   숫자: ${facts.join(" / ").slice(0, 500)}\n` : "") + srcs;
+  }).join("\n\n");
+  const prompt = `당신은 전 산업을 커버하는 증권사 리서치센터장입니다. 아래 [카드]는 다른 AI가 "오늘 가장 중요하다"며 8점 이상을 준 후보입니다.
+화면 맨 위에는 이 중 일부만 하루 종일 남으므로, 후하게 준 점수를 엄격하게 다시 검사해서 verify_top_cards 도구로 반환하세요.
+- 질문: "이 글을 읽고 나서 바꿔야 할 숫자(전망·추정·가정)가 있는가?" 없으면 8점 미만
+- 이미 알려진 얘기의 재전달·정리면 5점 이하, 근거 숫자 없는 의견·전망이면 7점 이하
+- 산업을 가리지 말 것: 반도체·AI라고 더 주지 말고, 소비·금융·에너지·산업재·바이오·정책도 같은 기준
+- 9~10점은 오늘 전체에서 많아야 두세 건
+
+[중요도 기준]
+${IMPACT_RULES}${feedbackText}
+
+[카드]
+${cardLines}`;
+  const { args, finishReason } = await callGemini(apiKey, VERIFY_TOOL, prompt, MAX_TOKENS);
+  const byIndex = new Map();
+  for (const r of (args && Array.isArray(args.cards)) ? args.cards : []) {
+    if (Number.isInteger(r.index) && r.index >= 1 && r.index <= pending.length && !byIndex.has(r.index)) byIndex.set(r.index, r);
+  }
+  if (!byIndex.size) throw new Error(`상위 후보 검사 응답이 비어 있음(${finishReason})`);
+  const runAtIso = new Date().toISOString();
+  let lowered = 0;
+  for (let i = 0; i < pending.length; i++) {
+    const c = pending[i], r = byIndex.get(i + 1);
+    if (!r) continue; // 빠뜨린 카드는 다음에 다시
+    let score = Number.isFinite(Number(r.score)) ? Math.max(1, Math.min(10, Math.round(Number(r.score)))) : aiScoreOf(c);
+    if (r.repeat) score = Math.min(score, 5);
+    if (r.opinion_only && !r.number_changed) score = Math.min(score, 7);
+    if (!r.number_changed && !r.big_event) score = Math.min(score, 7);
+    const reason = typeof r.reason === "string" ? r.reason.replace(/\s+/g, " ").trim().slice(0, 30) : "";
+    const updates = [...(c.updates || []), { at: c.updated_at, verified: true, score, ...(reason ? { verify_reason: reason } : {}), run_at: runAtIso, model: lastModelUsed }];
+    const { error: upErr } = await sb.from("clusters").update({ updates }).eq("id", c.id);
+    if (upErr) throw upErr;
+    if (score < aiScoreOf(c)) lowered++;
+  }
+  console.log(`상위 후보 ${pending.length}개 검사(점수 내림 ${lowered}개)`);
+  return pending.length;
+}
+
 // ── 자동 요약 잠금(2026-11-26 추가) ─────────────────────────────
 // 요약이 5분마다 자동으로 돌고(api/tick.js) 사람도 "지금 업데이트"를 누를 수 있어서, 둘이 겹치면 같은 글을
 // 동시에 처리해 카드가 중복될 수 있음. status 테이블 id 3 줄을 잠금 겸 "마지막 자동 요약 결과" 기록으로 씀:
@@ -1559,10 +1690,11 @@ export default async function handler(req, res) {
   }
 
   // summarizeCore의 응답을 가로채서 잠금 해제 메모로 남김(화면 상단 "자동 요약" 표시에 쓰임)
-  let code = 200, body = {}, rescored = 0, unbundled = 0;
+  let code = 200, body = {}, rescored = 0, unbundled = 0, verified = 0;
   const capture = { status(c) { code = c; return capture; }, json(j) { body = j; } };
   try {
     modelCandidates = null; modelDb = sb; lastModelUsed = "";
+    feedbackText = await loadFeedback(sb);
     await summarizeCore(req, capture, sb, GEMINI_API_KEY);
     // 새 글 정리가 밀려 있지 않을 때만 옛 카드를 한 묶음 다시 봄. 여기서 실패해도 새 글 정리 결과에는 영향 없게 따로 감쌈
     if (code === 200) {
@@ -1572,12 +1704,14 @@ export default async function handler(req, res) {
     if (code === 200 && !body.has_more_backlog) {
       try { rescored = await rescoreOldClusters(sb, GEMINI_API_KEY); }
       catch (err) { console.error("옛 카드 다시 보기 실패(무시):", err.message); }
+      try { verified = await verifyTopCards(sb, GEMINI_API_KEY); }
+      catch (err) { console.error("상위 후보 검사 실패(무시):", err.message); }
     }
   } catch (err) {
     code = 500; body = { error: String(err.message || err) };
   }
   const note = code !== 200 ? `오류: ${body.error || code}`
-    : body.skipped ? (rescored ? `새 글 없음 · 옛 카드 ${rescored}개 다시 봄` : "새 글 없음") + (unbundled ? ` · 묶인 글 ${unbundled}개 분리` : "")
+    : body.skipped ? (rescored ? `새 글 없음 · 옛 카드 ${rescored}개 다시 봄` : "새 글 없음") + (unbundled ? ` · 묶인 글 ${unbundled}개 분리` : "") + (verified ? ` · 상위 ${verified}개 검사` : "")
     : `${body.item_count}건 정리(새 카드 ${body.new_clusters}개, 갱신 ${body.updated_clusters}개)` + (body.has_more_backlog ? " · 밀린 것 남음" : "") + (lastModelUsed ? ` · ${lastModelUsed}` : "");
   await releaseLock(sb, note);
   res.status(code).json(body);

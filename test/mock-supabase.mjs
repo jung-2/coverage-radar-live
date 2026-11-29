@@ -11,6 +11,8 @@ export function makeDb() {
     gte(c, v) { this.filters.push(r => r[c] >= v); return this; }
     lt(c, v) { this.filters.push(r => r[c] != null && r[c] < v); return this; }
     in(c, vs) { this.filters.push(r => vs.includes(r[c])); return this; }
+    // jsonb 배열 포함(@>) — 원소가 객체면 그 키들이 다 같은 원소가 하나라도 있으면 맞음
+    contains(c, vs) { this.filters.push(r => (vs || []).every(v => (r[c] || []).some(x => x && typeof v === "object" ? Object.entries(v).every(([k, val]) => x[k] === val) : x === v))); return this; }
     order(c, { ascending = true } = {}) { this.orders.push([c, ascending]); return this; }
     limit(n) { this.max = n; return this; }
     maybeSingle() { this.one = true; return this; }

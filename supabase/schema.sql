@@ -86,8 +86,9 @@ create policy "keywords public delete" on keywords for delete using (true);
 
 alter table telegram_channels enable row level security;
 create policy "channels public read" on telegram_channels for select using (true);
-create policy "channels public insert" on telegram_channels for insert with check (true);
-create policy "channels public delete" on telegram_channels for delete using (true);
+-- (2026-11-29) 채널 추가·삭제는 주인만: 아래 두 줄은 supabase/owner-only.sql로 지움. 추가·삭제는 /api/admin(암호 확인)이 service 키로 함
+-- create policy "channels public insert" on telegram_channels for insert with check (true);
+-- create policy "channels public delete" on telegram_channels for delete using (true);
 
 alter table status enable row level security;
 create policy "status public read" on status for select using (true);
