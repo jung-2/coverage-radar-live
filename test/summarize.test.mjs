@@ -398,7 +398,7 @@ test("관리자 기능은 암호가 맞을 때만: 채널 추가·삭제, 카드
   await callAdmin({ action: "remove_channel", handle: "newchan", password: "secret-pw" });
   assert.equal(db.DB.telegram_channels.length, 0);
   db.DB.clusters.push({ id: 50, headline: "카드", updates: [{ at: "x", note: "n", score: 9 }] });
-  await callAdmin({ action: "vote", id: 50, vote: "down", password: "secret-pw" });
+  await callAdmin({ action: "vote", id: 50, vote: "down" }); // ▲/▼는 암호 없이
   await callAdmin({ action: "vote", id: 50, vote: "up", password: "secret-pw" });
   assert.deepEqual(db.DB.clusters[0].updates.filter(u => u.feedback).map(u => u.feedback), ["up"], "다시 누르면 앞 표시는 지워짐");
 });

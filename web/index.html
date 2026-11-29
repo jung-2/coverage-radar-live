@@ -415,10 +415,15 @@ async function removeKeyword(term){
   await sb.from("keywords").delete().eq("term", term);
   loadKeywords();
 }
-// 주인만 하는 일(2026-11-29): 채널 추가·삭제, ▲/▼ — 서버(/api/admin)가 암호(Vercel 환경변수 ADMIN_PASSWORD)를 확인함.
+// 주인만 하는 일(2026-11-29): 채널 추가·삭제(▲/▼는 암호 없이) — 서버(/api/admin)가 암호(Vercel 환경변수 ADMIN_PASSWORD)를 확인함.
 // 암호는 처음 한 번 물어보고 이 브라우저에만 저장. 틀리면 지우고 다시 물어봄.
 const ADMIN_PW_KEY = "radar_admin_pw";
-async function adminCall(payload){
+async function adminCall(payload, needPw = true){
+  if (!needPw){
+    const r = await fetch("/api/admin", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(payload)});
+    if (!r.ok){ const j = await r.json().catch(()=>({})); alert(j.error || ("오류 " + r.status)); return false; }
+    return true;
+  }
   let pw = "";
   try { pw = localStorage.getItem(ADMIN_PW_KEY) || ""; } catch {}
   if (!pw){ pw = (window.prompt("관리자 암호(주인만 바꿀 수 있음)") || "").trim(); if (!pw) return false; }
@@ -444,7 +449,7 @@ async function removeChannel(handle){
 async function voteCard(id, vote){
   const c = allClusters.find(x=>String(x.id) === String(id));
   const cur = c ? clusterView(c).feedback : "";
-  await adminCall({action:"vote", id: Number(id) || id, vote: cur === vote ? "clear" : vote});
+  await adminCall({action:"vote", id: Number(id) || id, vote: cur === vote ? "clear" : vote}, false); // ▲/▼는 암호 없이
 }
 
 // ── 텔레그램 탭(2026-11-28 다시 짬) ─────────────────────────────────

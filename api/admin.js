@@ -1,5 +1,5 @@
 // Vercel 서버리스 함수 — 주인만 할 수 있는 일(2026-11-29 추가, 사용자: "채널 추가는 나만 수정 가능하게").
-//   - vote:           카드에 "더 중요(up) / 덜 중요(down)" 표시 → AI가 다음 점수를 매길 때 예시로 씀(summarize.js loadFeedback)
+//   - vote:           (암호 없이 누구나 — 2026-11-29 사용자: "버튼은 상관없고 채널 추가·삭제에만 암호") 카드에 "더 중요(up) / 덜 중요(down)" 표시 → AI가 다음 점수를 매길 때 예시로 씀(summarize.js loadFeedback)
 //   - add_channel:    텔레그램 채널 추가
 //   - remove_channel: 텔레그램 채널 삭제
 //   - check:          암호가 맞는지만 확인
@@ -20,12 +20,13 @@ const HANDLE_RE = /^[A-Za-z0-9_]{4,64}$/;
 export default async function handler(req, res) {
   if (req.method !== "POST") { res.status(405).json({ error: "POST만 지원함" }); return; }
   const { SUPABASE_URL, SUPABASE_SERVICE_KEY, ADMIN_PASSWORD } = process.env;
-  if (!ADMIN_PASSWORD) { res.status(503).json({ error: "관리자 암호(ADMIN_PASSWORD)가 아직 설정되지 않음 — Vercel 환경변수에 넣어야 함" }); return; }
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) { res.status(500).json({ error: "서버 환경변수가 설정되지 않음" }); return; }
+  const open = body0 => body0 && body0.action === "vote"; // 암호 없이 되는 일
   let body = req.body;
   try { if (typeof body === "string") body = JSON.parse(body); } catch { body = {}; }
   body = body || {};
-  if (!body.password || !sameSecret(body.password, ADMIN_PASSWORD)) { res.status(401).json({ error: "암호가 틀림" }); return; }
+  if (!open(body) && !ADMIN_PASSWORD) { res.status(503).json({ error: "관리자 암호(ADMIN_PASSWORD)가 아직 설정되지 않음 — Vercel 환경변수에 넣어야 함" }); return; }
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) { res.status(500).json({ error: "서버 환경변수가 설정되지 않음" }); return; }
+  if (!open(body) && (!body.password || !sameSecret(body.password, ADMIN_PASSWORD))) { res.status(401).json({ error: "암호가 틀림" }); return; }
 
   const sb = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
   try {
