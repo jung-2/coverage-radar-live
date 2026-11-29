@@ -1,6 +1,6 @@
 // Vercel 서버리스 함수 — 텔레그램/추적 키워드 수집을 실행함(2026-11-26 추가).
 // GitHub Actions 예약 실행이 "5분마다"로 설정돼 있어도 실제론 6~10시간에 한 번만 돌아서 데이터가 계속 묵었음.
-// 그래서 대시보드(web/index.html)를 열어 두면 화면이 5분마다 이걸 불러서 직접 수집하게 함. GitHub Actions는 예비용으로 남겨 둠.
+// 그래서 대시보드(web/index.html)를 열어 두면 화면이 1분마다 이걸 불러서 직접 수집하게 함. GitHub Actions는 예비용으로 남겨 둠.
 // 실제 수집 로직은 scraper/collect.mjs(GitHub Actions와 같은 코드).
 //
 // 누가 막 불러도 괜찮게: 종류별로 마지막 수집 후 MIN_INTERVAL_MS가 안 지났으면 건너뜀.
@@ -11,13 +11,14 @@
 import { createClient } from "@supabase/supabase-js";
 import { runCollect } from "../scraper/collect.mjs";
 
-const MIN_INTERVAL_MS = 4 * 60 * 1000;
+// 2026-11-30 "더 자주": 텔레그램 1분(t.me 미리보기는 가벼움), 키워드 3분(Google News에 한 번에 ~90번 검색이라 너무 자주면 막힐 수 있음)
+const MIN_INTERVAL_MS = { telegram: 50 * 1000, keywords: 170 * 1000 };
 const STATUS_ID = { telegram: 1, keywords: 2 };
 
 // 이번에 내가 돌릴 차례인지 — 마지막 수집이 MIN_INTERVAL_MS 전보다 오래됐을 때만 last_run_at을 지금으로 바꾸고 true
 async function claim(sb, mode) {
   const now = new Date();
-  const staleBefore = new Date(now.getTime() - MIN_INTERVAL_MS).toISOString();
+  const staleBefore = new Date(now.getTime() - MIN_INTERVAL_MS[mode]).toISOString();
   const { data, error } = await sb
     .from("status")
     .update({ last_run_at: now.toISOString() })
@@ -29,7 +30,7 @@ async function claim(sb, mode) {
   // status 줄 자체가 아직 없거나 시각이 비어 있으면(처음) 그냥 돌림 — runCollect가 채워 줌
   const { data: row } = await sb.from("status").select("id, last_run_at").eq("id", STATUS_ID[mode]).maybeSingle();
   if (row && row.last_run_at) return false;
-  if (row) await sb.from("status").update({ last_run_at: now.toISOString() }).eq("id", STATUS_ID[mode]); // 실패해도 4분간은 다시 안 돌게
+  if (row) await sb.from("status").update({ last_run_at: now.toISOString() }).eq("id", STATUS_ID[mode]); // 실패해도 바로 다시 안 돌게
   return true;
 }
 

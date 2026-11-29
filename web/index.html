@@ -263,7 +263,7 @@
           <button class="tab-btn" data-tab="keyword">추적 키워드</button>
         </div>
         <div class="brief-status" id="brief-status"></div>
-        <button id="brief-btn" title="5분마다 자동으로 정리됨. 지금 바로 돌리고 싶을 때만 누르면 됨">지금 업데이트</button>
+        <button id="brief-btn" title="1분마다 자동으로 정리됨. 지금 바로 돌리고 싶을 때만 누르면 됨">지금 업데이트</button>
       </div>
 
       <div class="toolbar" id="tg-toolbar">
@@ -830,7 +830,7 @@ function hotListHtml(clusters){
 function postHtml(it, inDrawer){
   const c = clusterByUrl.get(it.url);
   const badge = c ? impactBadge(c.impact, true)
-    : `<span class="sig-badge sig-badge-sm" style="background:var(--info)" title="아직 AI 정리 전 — 5분 안에 자동으로 정리됨">정리 대기</span>`;
+    : `<span class="sig-badge sig-badge-sm" style="background:var(--info)" title="아직 AI 정리 전 — 1~2분 안에 자동으로 정리됨">정리 대기</span>`;
   const ch = String(it.source || "").replace(TG_PREFIX, "");
   const into = c && !inDrawer ? `<button class="link-btn" data-open="${esc(c.id)}" title="이 글이 들어간 카드 열기">→ ${esc(headText(c))}</button>` : "";
   return `
@@ -1270,7 +1270,7 @@ function renderActiveTab(){
     document.getElementById("today-title").textContent = `오늘 (${monthDayLabel(cachedTodayKey)}) — 사건 ${t.length}건${filtered ? ` (전체 ${cachedTodayClusters.length}건 중)` : ""}`;
     document.getElementById("yesterday-summary").textContent = `어제 (${monthDayLabel(cachedYestKey)}) — 사건 ${y.length}건`;
     todayEl.innerHTML = hotListHtml(t)
-      + gridHtml(t, filtered ? "조건에 맞는 카드 없음" : "아직 정리된 게 없음 — 새 글이 들어오면 5분 안에 자동으로 정리됨");
+      + gridHtml(t, filtered ? "조건에 맞는 카드 없음" : "아직 정리된 게 없음 — 새 글이 들어오면 1~2분 안에 자동으로 정리됨");
     yestEl.innerHTML = gridHtml(y, "기록 없음");
   }
   const pending = todayPosts.filter(it=>!clusterByUrl.has(it.url)).length;
@@ -1507,7 +1507,7 @@ async function init(){
   await Promise.all([loadKeywords(), loadChannels(), loadTgItems(), loadClusters(), loadKeywordItems(), loadPriceMoves()]);
   await loadStatus();
 
-  // 실시간 구독 — DB에 새 행이 쓰이는 즉시 화면 반영 (수집은 아래 autoCollect가 5분마다 부르는 /api/poll)
+  // 실시간 구독 — DB에 새 행이 쓰이는 즉시 화면 반영 (수집은 아래 autoCollect가 1분마다 부르는 /api/poll)
   sb.channel("public:items")
     .on("postgres_changes", {event:"INSERT", schema:"public", table:"items"}, payload=>{
       addTgItemLive(payload.new);
@@ -1547,18 +1547,18 @@ async function init(){
 
   setInterval(renderStatus, 60000); // "자동 처리 멈춤" 경고가 시간이 지나면 뜨도록
 
-  // 자동 처리(2026-11-26): 주 경로는 Supabase 예약(pg_cron)이 5분마다 /api/tick을 부르는 것. 화면을 열어 두면
-  // 여기서도 5분마다 불러서, 예약이 아직 설정 안 됐거나 멈췄을 때도 돌게 함. 서버가 수집은 4분 안에 이미 돌았으면
+  // 자동 처리(2026-11-26): 주 경로는 Supabase 예약(pg_cron)이 1분마다 /api/tick을 부르는 것. 화면을 열어 두면
+  // 여기서도 1분마다 불러서, 예약이 아직 설정 안 됐거나 멈췄을 때도 돌게 함. 서버가 수집은 방금(텔레그램 1분·키워드 3분) 돌았으면
   // 건너뛰고, 요약은 잠금으로 한 번만 돌게 하니까 탭 여러 개여도 괜찮음.
   // 새 글은 위 실시간 구독으로 화면에 바로 들어옴. 화면이 안 보일 땐(다른 탭) 안 부름.
   autoCollect();
-  setInterval(autoCollect, 5 * 60 * 1000);
+  setInterval(autoCollect, 60 * 1000);
   document.addEventListener("visibilitychange", autoCollect);
 }
 let lastAutoCollect = 0;
 async function autoCollect(){
   if (document.visibilityState !== "visible") return;
-  if (Date.now() - lastAutoCollect < 4 * 60 * 1000) return;
+  if (Date.now() - lastAutoCollect < 50 * 1000) return;
   lastAutoCollect = Date.now();
   try{
     const res = await fetch("/api/tick?by=screen", {method:"POST"});
