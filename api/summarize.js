@@ -1295,7 +1295,7 @@ ${STYLE_RULES}`;
 // 원문과 함께 AI에게 다시 보여주고, 중요도·이유·설명·숫자 목록을 새로 받아 저장함. 한 번 본 카드는 reason이 붙어서 다시 안 봄
 // (AI가 빠뜨린 카드도 "다시 봄"으로 표시해서 같은 카드를 끝없이 다시 보지 않게 함). 다 보고 나면 이 단계는 할 일이 없어서 그냥 지나감.
 // 카드 순서가 흔들리지 않게 updated_at은 안 바꿈.
-const RESCORE_BATCH = 20;
+const RESCORE_BATCH = 12; // (2026-11-29 20→12: 20개는 응답이 길어서 AI가 빈 답을 돌려준 적 있음)
 const RESCORE_SOURCE_CHARS = 700;  // 카드 하나당 보여줄 원문 길이(글 하나)
 const RESCORE_SOURCES = 2;         // 카드 하나당 보여줄 원문 수(최근 것부터)
 
@@ -1385,9 +1385,12 @@ async function rescoreOldClusters(sb, apiKey) {
     c.impact = "medium";
   }
   // 다시 볼 카드: 새 기준으로 본 적 없는 카드 + 아직 점수(score)를 한 번도 안 받은 카드. 중요도 높은 것부터
-  const seenNew = c => (c.updates || []).some(u => u && u.reason);
-  const hasScore = c => (c.updates || []).some(u => u && typeof u.score === "number");
-  const newStyle = c => (c.updates || []).some(u => u && u.style === STYLE_VERSION); // 새 문체 규칙으로 쓴 적 있는 카드
+  // (2026-11-29 고침) AI가 답을 안 준 카드에도 "다시 봄"·빈 설명·5점을 덮어써서 카드가 망가졌었음. 그런 빈 기록은 없는 걸로 보고 다시 봄
+  const isEmptyMiss = u => u && u.rescored && u.reason === "다시 봄" && !String(u.note || "").trim() && !(u.facts || []).length && !u.gave_up;
+  const realUps = c => (c.updates || []).filter(u => u && !isEmptyMiss(u));
+  const seenNew = c => realUps(c).some(u => u.reason);
+  const hasScore = c => realUps(c).some(u => typeof u.score === "number");
+  const newStyle = c => realUps(c).some(u => u.style === STYLE_VERSION); // 새 문체 규칙으로 쓴 적 있는 카드
   // 제목이 "날것"(링크 주소, 원문 첫 줄을 그대로 자른 것)인 카드는 제목을 한 번 새로 짓게 함(retitled 표시로 한 번만)
   const needsTitle = c => isRawTitle(c) && !(c.updates || []).some(u => u && u.retitled);
   const pending = (rows || []).filter(c => needsReview(c) || !seenNew(c) || !hasScore(c) || !newStyle(c) || needsTitle(c))
@@ -1452,16 +1455,31 @@ ${STYLE_RULES}
 [카드]
 ${cardLines}`;
 
-  const { args } = await callGemini(apiKey, RESCORE_TOOL, prompt, MAX_TOKENS);
+  const { args, finishReason } = await callGemini(apiKey, RESCORE_TOOL, prompt, MAX_TOKENS);
   const byIndex = new Map();
   for (const r of (args && Array.isArray(args.cards)) ? args.cards : []) {
     if (Number.isInteger(r.index) && r.index >= 1 && r.index <= pending.length && !byIndex.has(r.index)) byIndex.set(r.index, r);
   }
+  // 답이 통째로 비었으면 아무것도 안 고침(다음 실행이 다시 봄)
+  if (!byIndex.size) throw new Error(`다시 보기 응답이 비어 있음(${finishReason}) — 카드는 그대로 둠`);
   const runAtIso = new Date().toISOString();
   let changed = 0;
   for (let i = 0; i < pending.length; i++) {
     const c = pending[i];
     const r = byIndex.get(i + 1);
+    const kept = (c.updates || []).filter(u => u && !isEmptyMiss(u)).map(({ needs_review, ...u }) => u);
+    if (!r) {
+      // AI가 이 카드만 빠뜨림: 두 번까지는 그대로 두고 다음에 다시 봄. 세 번째엔 옛 중요도·설명을 그대로 두고 "다시 봄"만 표시(끝없이 다시 보지 않게)
+      const misses = ((c.updates || []).at(-1) || {}).rescore_miss || 0;
+      const last = (c.updates || []).length - 1;
+      const updates = misses < 2
+        ? (c.updates || []).map((u, k) => k === last ? { ...u, rescore_miss: misses + 1 } : u)
+        : [...kept, { at: c.updated_at, note: "", reason: "다시 봄", gave_up: true, style: STYLE_VERSION, run_at: runAtIso, rescored: true,
+            ...(Math.max(0, ...kept.map(u => u.score || 0)) ? { score: Math.max(...kept.map(u => u.score || 0)) } : {}) }];
+      const { error: mErr } = await sb.from("clusters").update({ updates }).eq("id", c.id);
+      if (mErr) throw mErr;
+      continue;
+    }
     let impact = r && ["high", "medium", "low"].includes(r.impact) ? r.impact : (c.impact || "low");
     const note = r && typeof r.note === "string" ? r.note.trim() : "";
     const facts = r ? cleanFacts(r.facts) : [];
@@ -1470,7 +1488,7 @@ ${cardLines}`;
       ? r.impact_reason.replace(/\s+/g, " ").trim().slice(0, 30) : "다시 봄";
     const hadFacts = facts.length || (c.updates || []).some(u => u && Array.isArray(u.facts) && u.facts.length);
     const score = cleanScore(r && r.importance_score, impact, hadFacts ? 1 : 0);
-    const updates = [...(c.updates || []).map(({ needs_review, ...u }) => u), { at: c.updated_at, note, ...(facts.length ? { facts } : {}), reason, score, style: STYLE_VERSION, run_at: runAtIso, rescored: true,
+    const updates = [...kept, { at: c.updated_at, note, ...(facts.length ? { facts } : {}), reason, score, style: STYLE_VERSION, run_at: runAtIso, rescored: true,
       ...(rawIds.has(c.id) ? { retitled: true } : {}) }];
     const newHead = r && typeof r.headline === "string" ? r.headline.replace(/\s+/g, " ").trim() : "";
     // 새 제목은 지금 제목과 닮았을 때만 받음(표기·말투만 고친 것). 주제가 바뀐 제목은 버림

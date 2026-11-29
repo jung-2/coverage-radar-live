@@ -352,3 +352,25 @@ test("이미 묶여 버린 카드는 제목과 다른 글을 떼어 내고, 떼�
   assert.equal(moved.updates[0].needs_review, true);
   assert.equal(await unbundleClusters(db.client), 0);
 });
+
+test("다시 보기에서 AI 답이 비면 카드를 안 건드리고, 전에 빈 답으로 망가진 카드는 다시 봄", async () => {
+  const today = new Date(NOW + 9 * 3600e3).toISOString().slice(0, 10);
+  const at = new Date(NOW - 3600e3).toISOString();
+  db.DB.items.push(tgItem(1, microIso(NOW - 3 * 3600e3), { summary: "미국 소비 -4.2%" }));
+  const good = { at, note: "미국 소비 둔화", facts: ["소비 -4.2%"], reason: "전망치 변경", score: 9, style: 5 };
+  db.DB.clusters.push({ id: 702, day_key: today, headline: "미국 소비 둔화", impact: "high", targets: ["미국 소비"], why: "미국 소비 둔화",
+    sources: [{ title: "미국 소비", url: "https://t.me/ch/0001", source: "텔레그램: ch", published_at: at }],
+    updates: [good, { at, note: "", reason: "다시 봄", score: 5, style: 6, rescored: true, run_at: at }], updated_at: at });
+  db.DB.briefings.push({ id: 0, created_at: new Date(NOW - 60e3).toISOString(), period_to: microIso(NOW - 60e3) });
+  rescoreAnswer = [];
+  await press(false);
+  const c = db.DB.clusters.find(x => x.id === 702);
+  assert.equal(rescorePrompts.length, 1, "빈 기록은 없는 걸로 보고 다시 봄");
+  assert.equal(c.impact, "high");
+  assert.equal(c.why, "미국 소비 둔화", "빈 답이면 덮어쓰지 않음");
+  rescoreAnswer = [{ index: 1, headline: "미국 소비 둔화", impact: "high", impact_reason: "전망치 변경", importance_score: 9, note: "미국 소비 둔화 확인", facts: ["소비 -4.2%"] }];
+  await press(true);
+  const c2 = db.DB.clusters.find(x => x.id === 702);
+  assert.equal(c2.updates.at(-1).score, 9);
+  assert.ok(!c2.updates.some(u => u.reason === "다시 봄"), "빈 기록은 지워짐");
+});
