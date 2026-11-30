@@ -93,6 +93,7 @@
   .sig-title a:hover{text-decoration:underline;}
   .sig-why{font-size:11.5px;color:var(--sub);margin-top:4px;line-height:1.65;}
   .hot-box{background:var(--block);border:1px solid var(--border);border-left:3px solid var(--miss);border-radius:8px;padding:8px 10px;margin-bottom:1cm;}  /* 아래 카드들과 1cm 띄움(사용자 지정) */
+  .hot-learn{font-size:10px;color:var(--sub);margin-bottom:3px;}
   .hot-title{font-size:11px;font-weight:700;color:var(--miss);margin-bottom:2px;}
   .hot-row{padding:5px 0;border-top:1px solid var(--border);font-size:12.5px;line-height:1.5;}
   .hot-title+.hot-row{border-top:none;}
@@ -323,6 +324,7 @@
   <aside class="drawer" id="drawer"></aside>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="score.js"></script>
 <script>
 // ── 여기 두 값을 Supabase 프로젝트 정보로 채우세요 (Settings > API) ──
 const SUPABASE_URL = "https://jbagbwhdiswsubidzagb.supabase.co";
@@ -615,6 +617,30 @@ const openPosts = new Set(); // "원문 전체"에서 펼쳐 둔 글(화면이 �
 let tgItems = [];
 const tgByUrl = new Map();
 let allClusters = [];
+// ▲/▼로 배운 가중치(status id 5, api/_learn.js). 바뀌면 점수와 높음/중간/낮음을 다시 계산함
+let learn = {weights: RadarScore.BASE_WEIGHTS, stats: null}, learnKey = "";
+function applyScoring(){
+  for (const c of allClusters){
+    const v = clusterView(c);
+    if (v.graded) c.impact = RadarScore.impactOf(v.score);
+  }
+}
+function setLearn(row){
+  if (!row || !row.last_note || row.last_note === learnKey) return;
+  try { const j = JSON.parse(row.last_note); learn = {weights: j.weights || RadarScore.BASE_WEIGHTS, stats: j.stats || null}; } catch { return; }
+  learnKey = row.last_note;
+  applyScoring();
+  scheduleTgRender();
+}
+function learnLine(){
+  const t = learn.stats;
+  if (!t || !(t.up + t.down)) return "";
+  const hit = x => `▲ ${x.upHit}/${t.up} · ▼ ${x.downHit}/${t.down}`;
+  const changed = RadarScore.ITEMS.filter(i => Math.abs((learn.weights[i.key] ?? i.w) - i.w) >= 0.1)
+    .map(i => `${i.label} ${i.w} → ${learn.weights[i.key]}`).join(", ");
+  return `<div class="hot-learn">내 표시 ${t.up + t.down}개로 학습${t.waiting ? ` (${t.waiting}개는 채점 대기)` : ""} · 안 보여준 표시 맞히기: 학습 전 ${hit(t.base)} → 학습 후 ${hit(t.learned)}`
+    + `${changed ? `<br>바뀐 가중치: ${esc(changed)}` : ""}</div>`;
+}
 const clusterByUrl = new Map();
 let channelHandles = [];
 
@@ -622,7 +648,7 @@ let channelHandles = [];
 // 카드 제목(외화 금액은 billion/million으로)
 function headText(c){ return fxUnits(decodeEnt(c.headline)); }
 function clusterView(c){
-  const stamp = `${c.updated_at}|${(c.updates||[]).length}|${(c.sources||[]).length}`;
+  const stamp = `${c.updated_at}|${(c.updates||[]).length}|${(c.sources||[]).length}|${learnKey}`;
   if (c._v && c._v.stamp === stamp) return c._v;
   const allUps = (Array.isArray(c.updates) ? c.updates : []).slice().sort((a,b)=> new Date(b.at) - new Date(a.at));
   // 새 문체(개조식, summarize.js STYLE_VERSION)로 쓴 설명이 하나라도 있으면 그것만 씀 — 옛 말투("~했습니다") 설명과 안 섞이게.
@@ -659,13 +685,16 @@ function clusterView(c){
   let vIdx = -1; raw.forEach((u,i)=>{ if (u.verified && typeof u.score === "number") vIdx = i; });
   const after = raw.slice(vIdx + 1).filter(u=>!u.feedback && !u.verified && typeof u.score === "number").map(u=>u.score);
   const pool = vIdx >= 0 ? [raw[vIdx].score, ...after] : after;
-  const score = pool.length ? Math.max(...pool) : (c.impact === "high" ? 7 : c.impact === "medium" ? 5 : 2);
+  // (2026-11-30) 체크 항목이 있는 카드는 지금 가중치로 화면에서 다시 계산(web/score.js) — ▲/▼ 학습이 바로 반영됨. 위 방식은 옛 카드용
+  const graded = RadarScore.cardScore(c, learn.weights);
+  const score = graded ? graded.score : pool.length ? Math.max(...pool) : (c.impact === "high" ? 7 : c.impact === "medium" ? 5 : 2);
+  const why = graded ? RadarScore.explain(graded.checks, learn.weights) : "";
   const verifyReason = vIdx >= 0 ? String(raw[vIdx].verify_reason || "") : "";
   const fbU = [...raw].reverse().find(u=>u.feedback);
   const feedback = fbU ? fbU.feedback : "";
   const channels = new Set(sources.map(s=>s.source)).size;
   const rank = score + (channels >= 3 ? 1 : channels === 2 ? 0.5 : 0) + (feedback === "up" ? 3 : feedback === "down" ? -5 : 0);
-  c._v = {stamp, facts, notes, sources, hay, reason, score, channels, rank, feedback, verifyReason};
+  c._v = {stamp, facts, notes, sources, hay, reason, score, channels, rank, feedback, verifyReason, why, graded};
   return c._v;
 }
 
@@ -690,7 +719,7 @@ function postPasses(it){
   return true;
 }
 
-// ▲ 더 중요 / ▼ 덜 중요(2026-11-29) — 주인만(암호). 누른 표시는 AI가 다음에 점수를 매길 때 예시로 봄(summarize.js loadFeedback)
+// ▲ 더 중요 / ▼ 덜 중요(2026-11-29) — 주인만(암호). 누른 표시로 점수 항목 가중치를 다시 계산함(api/_learn.js)
 function voteHtml(c){
   const f = clusterView(c).feedback;
   return `<span class="vote"><button class="vote-btn${f === "up" ? " on" : ""}" data-vote="up" data-id="${esc(c.id)}" title="더 중요 — 이런 글을 더 위로">▲</button>`
@@ -819,11 +848,11 @@ function hotListHtml(clusters){
     const keyHtml = headline.startsWith(key) ? "" : `<span class="hot-key">${esc(key)}</span>`;
     return `<div class="hot-row">${newBadge(c.updated_at)}<span class="hot-time">${kstTimeLabel(c.updated_at)}</span>${keyHtml}`
       + `<button class="link-btn" data-open="${esc(c.id)}">${esc(headline)}</button>`
-      + `<span class="hot-score" title="AI 점수 ${v.score}점${v.channels > 1 ? ` + 채널 ${v.channels}곳` : ""}">${v.score}점${v.channels > 1 ? ` · 채널 ${v.channels}곳` : ""}${v.reason ? ` · ${esc(v.reason)}` : ""}${v.verifyReason ? ` · 검사: ${esc(v.verifyReason)}` : ""}</span>` + voteHtml(c)
+      + `<span class="hot-score" title="${v.why ? esc(v.why) : `AI 점수 ${v.score}점`}${v.channels > 1 ? ` + 채널 ${v.channels}곳` : ""}">${v.score}점${v.channels > 1 ? ` · 채널 ${v.channels}곳` : ""}${v.reason ? ` · ${esc(v.reason)}` : ""}${v.verifyReason ? ` · 검사: ${esc(v.verifyReason)}` : ""}${v.why ? ` · (${esc(v.why)})` : ""}</span>` + voteHtml(c)
       + (why ? `<div class="hot-why">${noteInline(why)}</div>` : "")
       + `</div>`;
   }).join("");
-  return `<div class="hot-box"><div class="hot-title">지금 중요한 것 · 중요도순 ${hot.length}건</div><div class="hot-rows">${rows}</div></div>`;
+  return `<div class="hot-box"><div class="hot-title">지금 중요한 것 · 중요도순 ${hot.length}건</div>${learnLine()}<div class="hot-rows">${rows}</div></div>`;
 }
 
 // ── "원문 전체" 보기 — 수집된 텔레그램 글을 하나도 안 빼고 그대로(최근순). 누르면 펼쳐짐 ──
@@ -867,6 +896,7 @@ async function openDrawer(id){
   const head = `<button class="drawer-close" id="drawer-close">닫기 ✕</button>
     <div class="sig-top" style="margin-bottom:6px">${impactBadge(c.impact)}${v.reason ? `<span class="impact-reason">${esc(v.reason)}</span>` : ""}<span class="post-time">마지막 업데이트 ${kstFullLabel(c.updated_at)}</span></div>
     <h2>${esc(headText(c))}</h2>
+    ${v.why ? `<div class="hot-learn">점수 ${v.score}점 = ${esc(v.why)}</div>` : ""}
     <div class="sig-top">${targets}</div>
     ${factsHtml}${notesHtml}
     <h3>원문 ${v.sources.length}건 (최근 것부터)</h3>`;
@@ -1303,6 +1333,7 @@ async function loadClusters(){
     if (data.length < 1000) break;
   }
   allClusters = rows;
+  applyScoring();
   clusterByUrl.clear();
   for (const c of allClusters) for (const s of (c.sources || [])) if (s && s.url) clusterByUrl.set(s.url, c);
   cachedTodayClusters = allClusters.filter(c=>c.day_key===cachedTodayKey);
@@ -1508,6 +1539,7 @@ async function loadLastBriefing(){
 async function loadStatus(){
   const {data} = await sb.from("status").select("*");
   for (const r of data || []) statusRows[r.id] = r;
+  setLearn(statusRows[5]);
   await loadLastBriefing();
 }
 
@@ -1527,6 +1559,7 @@ async function init(){
     .on("postgres_changes", {event:"*", schema:"public", table:"status"}, payload=>{
       if (!payload.new || payload.new.id == null) return;
       statusRows[payload.new.id] = payload.new;
+      setLearn(statusRows[5]);
       renderStatus();
     })
     .subscribe();

@@ -14,7 +14,7 @@ function check(path, label = path) {
   catch (e) { failed++; console.error(`FAIL ${label}\n${e.stderr}`); }
 }
 
-for (const f of [...files("api", ".js"), ...files("scraper", ".mjs"), ...files("test", ".mjs"), ...files("scripts", ".mjs")]) check(f);
+for (const f of [...files("api", ".js"), join("web", "score.js"), ...files("scraper", ".mjs"), ...files("test", ".mjs"), ...files("scripts", ".mjs")]) check(f);
 for (const f of files("web", ".html")) {
   const html = readFileSync(f, "utf8");
   const blocks = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);

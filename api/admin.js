@@ -1,5 +1,5 @@
 // Vercel 서버리스 함수 — 주인만 할 수 있는 일(2026-11-29 추가, 사용자: "채널 추가는 나만 수정 가능하게").
-//   - vote:           (암호 없이 누구나 — 2026-11-29 사용자: "버튼은 상관없고 채널 추가·삭제에만 암호") 카드에 "더 중요(up) / 덜 중요(down)" 표시 → AI가 다음 점수를 매길 때 예시로 씀(summarize.js loadFeedback)
+//   - vote:           (암호 없이 누구나 — 2026-11-29 사용자: "버튼은 상관없고 채널 추가·삭제에만 암호") 카드에 "더 중요(up) / 덜 중요(down)" 표시 → 점수 항목 가중치를 다시 계산함(_learn.js)
 //   - add_channel:    텔레그램 채널 추가
 //   - remove_channel: 텔레그램 채널 삭제
 //   - check:          암호가 맞는지만 확인
@@ -9,6 +9,7 @@
 // supabase/owner-only.sql을 Supabase에서 한 번 실행해야 완전히 막힘.
 
 import { createClient } from "@supabase/supabase-js";
+import { trainAndSave } from "./_learn.js";
 import { timingSafeEqual, createHash } from "node:crypto";
 
 const sameSecret = (a, b) => {
@@ -55,6 +56,8 @@ export default async function handler(req, res) {
       if (vote !== "clear") updates.push({ at: new Date().toISOString(), feedback: vote });
       const { error: upErr } = await sb.from("clusters").update({ updates }).eq("id", c.id);
       if (upErr) throw upErr;
+      // 누른 즉시 가중치를 다시 계산(실패해도 표시는 저장됐고, 1분 뒤 자동 정리가 다시 계산함)
+      try { await trainAndSave(sb); } catch (err) { console.error("▲/▼ 학습 실패(무시):", err.message); }
       res.status(200).json({ ok: true });
       return;
     }

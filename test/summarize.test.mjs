@@ -22,6 +22,7 @@ let rescoreAnswer = [];  // "옛 카드 다시 보기"에 가짜 AI가 답할 �
 let rescorePrompts = [];
 let verifyAnswer = [];   // "상위 후보 검사"에 가짜 AI가 답할 내용
 let verifyPrompts = [];
+let checkAnswer = [];   // "체크 항목 채우기"에 가짜 AI가 답할 내용
 let modelList = [];   // 가짜 모델 목록(비어 있으면 기본 모델만 씀)
 let modelsTried = [];  // 요약 호출에 쓰인 모델 이름들
 let missingModels = new Set(); // 이 모델은 404로 답함
@@ -37,6 +38,7 @@ globalThis.fetch = async (url, opt) => {
   const prompt = body.contents[0].parts[0].text;
   if (name === "split_telegram_digests") return geminiOk({ __name: name, splits: [] });
   if (name === "verify_top_cards") { geminiCalls++; geminiCalls--; verifyPrompts.push(prompt); return geminiOk({ __name: name, cards: verifyAnswer }); }
+  if (name === "check_cards") return geminiOk({ __name: name, cards: checkAnswer });
   if (name === "rescore_cards") { // 옛 카드 다시 보기 — 새 글 요약 호출 수(geminiCalls)에는 안 셈
     geminiCalls--;
     rescorePrompts.push(prompt);
@@ -72,7 +74,7 @@ async function press(continuation) {
 }
 const clusterUrls = () => db.DB.clusters.flatMap(c => c.sources.map(s => s.url));
 
-beforeEach(() => { db = makeDb(); script = []; geminiCalls = 0; rescoreAnswer = []; rescorePrompts = []; verifyAnswer = []; verifyPrompts = []; modelList = []; modelsTried = []; missingModels = new Set(); });
+beforeEach(() => { db = makeDb(); script = []; geminiCalls = 0; rescoreAnswer = []; rescorePrompts = []; verifyAnswer = []; verifyPrompts = []; checkAnswer = []; modelList = []; modelsTried = []; missingModels = new Set(); });
 
 test("같은 시각에 몰려 들어온 100건을 빠짐없이 한 번씩만 처리하고, 키워드 뉴스는 건드리지 않음", async () => {
   const at = microIso(NOW - 1800e3);
@@ -403,18 +405,42 @@ test("관리자 기능은 암호가 맞을 때만: 채널 추가·삭제, 카드
   assert.deepEqual(db.DB.clusters[0].updates.filter(u => u.feedback).map(u => u.feedback), ["up"], "다시 누르면 앞 표시는 지워짐");
 });
 
-test("사용자가 표시한 카드를 AI 프롬프트에 예시로 보여줌", async () => {
-  const at = new Date(NOW - 3600e3).toISOString();
-  db.DB.clusters.push({ id: 51, day_key: "2026-01-01", headline: "미국 소매판매 -1.2% 쇼크", impact: "medium", targets: [], sources: [],
-    updates: [{ at, note: "n", score: 5 }, { at, feedback: "up" }], updated_at: at });
-  db.DB.clusters.push({ id: 52, day_key: "2026-01-01", headline: "레오폴드 펀드 영상 제작", impact: "high", targets: [], sources: [],
-    updates: [{ at, note: "n", score: 9 }, { at, feedback: "down" }], updated_at: at });
+test("AI가 체크 항목을 주면 점수·중요도는 코드가 계산해서 저장", async () => {
   db.DB.items.push(tgItem(1, microIso(NOW - 60e3)));
-  let seen = "";
-  answerWith(p => { seen = p; return [{ indices: [1], existing_cluster_ref: 0, headline: "사건", impact: "low", targets: ["회사"], note: "한 줄", facts: [] }]; });
+  answerWith(() => [{ indices: [1], existing_cluster_ref: 0, headline: "D램 전망 상향", impact: "low", importance_score: 1, targets: ["D램"], note: "한 줄", facts: ["전망 10% → 20%"],
+    checks: { forecast: true, number: true, industry: true, big: false, event: false } }]);
   await press(false);
-  assert.match(seen, /더 중요하다[^]*미국 소매판매 -1\.2% 쇼크.*5점/);
-  assert.match(seen, /덜 중요하다[^]*레오폴드 펀드 영상 제작.*9점/);
+  const c = db.DB.clusters[0];
+  assert.deepEqual(c.updates[0].checks, ["forecast", "number", "industry"]);
+  assert.equal(c.updates[0].score, 8.5);
+  assert.equal(c.impact, "high");
+});
+
+test("▲/▼를 누르면 가중치가 실제로 바뀌어 status id 5에 저장되고, 표시를 지우면 원래대로", async () => {
+  const S = globalThis.RadarScore;
+  const at = new Date(NOW - 3600e3).toISOString();
+  const card = (id, checks) => ({ id, headline: `카드${id}`, sources: [], updates: [{ at, note: "n", facts: ["f"], checks }] });
+  for (let i = 1; i <= 6; i++) db.DB.clusters.push(card(i, ["number", "industry"]), card(i + 10, ["forecast", "event"]));
+  for (let i = 1; i <= 6; i++) { await callAdmin({ action: "vote", id: i, vote: "up" }); await callAdmin({ action: "vote", id: i + 10, vote: "down" }); }
+  const learned = JSON.parse(db.DB.status.find(r => r.id === 5).last_note);
+  assert.ok(learned.weights.industry > S.BASE_WEIGHTS.industry, "▲가 몰린 항목은 올라감");
+  assert.ok(learned.weights.forecast < S.BASE_WEIGHTS.forecast, "▼가 몰린 항목은 내려감");
+  assert.ok(S.scoreOf(["number", "industry"], learned.weights, true) > S.scoreOf(["number", "industry"], S.BASE_WEIGHTS, true));
+  assert.equal(learned.stats.up, 6);
+  for (let i = 1; i <= 6; i++) { await callAdmin({ action: "vote", id: i, vote: "clear" }); await callAdmin({ action: "vote", id: i + 10, vote: "clear" }); }
+  assert.deepEqual(JSON.parse(db.DB.status.find(r => r.id === 5).last_note).weights, S.BASE_WEIGHTS);
+});
+
+test("체크 항목이 없는 표시 카드는 AI에게 물어 채우고 학습에 넣음", async () => {
+  const at = new Date(NOW - 3600e3).toISOString();
+  db.DB.clusters.push({ id: 71, day_key: "2026-01-01", headline: "옛 카드", impact: "medium", targets: [], sources: [], why: "w",
+    updates: [{ at, note: "n", facts: ["f"], score: 6 }, { at, feedback: "up" }], updated_at: at });
+  db.DB.briefings.push({ id: 0, created_at: new Date(NOW - 60e3).toISOString(), period_to: microIso(NOW - 60e3) });
+  checkAnswer = [{ index: 1, checks: { number: true, industry: true } }];
+  await press(false);
+  const c = db.DB.clusters.find(x => x.id === 71);
+  assert.deepEqual(c.updates.at(-1).checks, ["number", "industry"]);
+  assert.equal(JSON.parse(db.DB.status.find(r => r.id === 5).last_note).stats.up, 1);
 });
 
 test("높음 8점 이상 후보는 한 번 더 검사해서, 반복·숫자 없는 의견은 점수를 내림. 새 점수가 붙기 전엔 다시 안 봄", async () => {
@@ -424,8 +450,8 @@ test("높음 8점 이상 후보는 한 번 더 검사해서, 반복·숫자 없�
     updates: [{ at, note: "n", facts: ["f"], reason: "전망치 변경", score, style: 6 }], updated_at: at });
   db.DB.clusters.push(card(61, "BofA 메모리 전망 재전달", 9), card(62, "관세 위법 판결 환급 1660억 달러", 9), card(63, "중간 점수 카드", 6));
   db.DB.briefings.push({ id: 0, created_at: new Date(NOW - 60e3).toISOString(), period_to: microIso(NOW - 60e3) });
-  verifyAnswer = [{ index: 1, number_changed: false, big_event: false, repeat: true, opinion_only: false, score: 9, reason: "재전달" },
-    { index: 2, number_changed: true, big_event: true, repeat: false, opinion_only: false, score: 9, reason: "판결+숫자" }];
+  verifyAnswer = [{ index: 1, checks: { forecast: true, industry: true, big: true, repeat: true }, reason: "재전달" },
+    { index: 2, checks: { number: true, event: true, industry: true, big: true }, reason: "판결+숫자" }];
   await press(false);
   assert.equal(verifyPrompts.length, 1);
   assert.ok(!verifyPrompts[0].includes("중간 점수 카드"), "8점 미만은 검사 안 함");

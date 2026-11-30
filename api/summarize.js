@@ -67,6 +67,8 @@
 // 백로그가 많이 밀렸을 때 여러 배치를 이어서 처리할 시간이 확보됨.
 
 import { createClient } from "@supabase/supabase-js";
+import "../web/score.js";
+import { trainAndSave } from "./_learn.js";
 
 // (2026-11-28) 사용자 결정: 무료 등급 안에서 윗급 모델로 올림(flash-lite → flash). 무료 한도가 더 빡빡해서
 // 429(한도 초과)가 자주 나면 "gemini-3.5-flash-lite"로 되돌릴 것.
@@ -200,6 +202,17 @@ function cleanScore(raw, impact, nFacts) {
   if (impact === "medium") s = Math.min(s, 7);
   return s;
 }
+
+// ── 체크 항목 점수(2026-11-30) — 위의 "AI가 1~10점"은 AI가 체크 항목을 안 줬을 때만 쓰는 예비. 계산식은 web/score.js
+const S = globalThis.RadarScore;
+let weights = S.BASE_WEIGHTS; // 실행마다 ▲/▼ 전체로 다시 계산(_learn.js)
+const CHECKS_SCHEMA = {
+  type: "object",
+  description: "중요도 체크 항목. 점수는 코드가 이 답으로 계산함. 항목마다 원문을 보고 해당하면 true, 아니면 false. 후하게 주지 말고 확실할 때만 true. 산업은 가리지 말 것",
+  properties: Object.fromEntries(S.ITEMS.map(i => [i.key, { type: "boolean", description: i.ask }])),
+  required: S.KEYS,
+};
+const readChecks = raw => raw && typeof raw === "object" ? S.cleanChecks(raw) : null; // null = AI가 안 줌
 
 // ── 잡동사니 통 막기(2026-11-28 추가) ──────────────────────────────
 // AI가 관련 없는 글을 "기타 소식 모음" 같은 카드 하나에 계속 몰아넣어서, 글 37개가 한 카드에 묻히고
@@ -419,7 +432,7 @@ export async function unbundleClusters(sb) {
     if (insErr) throw insErr;
     const keptKeys = new Set(keep.map(m => m.key));
     const updates = c.updates.map((u, i) => {
-      const { score, reason, style, ...rest } = u; // 점수·이유는 섞인 상태에서 매긴 것이라 버리고 다시 매김
+      const { score, checks, reason, style, ...rest } = u; // 점수·이유는 섞인 상태에서 매긴 것이라 버리고 다시 매김
       const next = { ...rest, note: ownLines(noteLines(u.note), members, keptKeys, weight).join("\n") };
       if (u.facts) next.facts = ownLines(u.facts, members, keptKeys, weight);
       if (i === last) { next.unbundled = true; next.needs_review = true; }
@@ -503,7 +516,7 @@ const IMPACT_RULES = `(2026-11-28 사용자가 직접 정한 기준 — 핵심�
 - 주가가 많이 올랐다/내렸다는 것만으로는 high가 아님(왜 움직였는지 새 숫자·사건이 있어야 함). 글이 길거나 유명한 사람이 썼다는 것도 이유가 안 됨
 - 산업을 가리지 말 것(2026-11-29 사용자: "전 산업 기준"): 반도체·AI·테크라는 이유로 점수를 더 주지 말 것. 소비·유통, 금융·은행, 에너지·원자재, 산업재·조선·방산, 바이오·헬스케어, 자동차·배터리, 정책·거시(금리·관세·환율)도 똑같은 기준으로 매길 것. 예: 미국 소비 지표가 숫자로 꺾였으면 메모리 가격 전망 변경과 같은 급으로 봄
 - impact_reason에 왜 그 중요도인지 한마디로 적을 것(도구 설명의 보기 중에서 고름)
-- importance_score(1~10)는 엄격하게: 화면 맨 위 "지금 중요한 것"에는 점수가 높은 것 몇 개만 하루 종일 남음. 9~10점은 "산업 전체의 전망치·판도가 실제로 바뀌고 그 숫자가 원문에 있는" 일에만 주고 하루에 많아야 한두 건. 숫자·구체적 사실이 없으면 6점을 넘기지 말 것. high는 8점 이상, medium은 4~7점, low는 1~3점과 맞출 것`;
+- checks(체크 항목)는 엄격하게: 점수는 코드가 이 답으로 계산하고, 화면 맨 위 "지금 중요한 것"에는 점수가 높은 것만 남음. 확실히 해당할 때만 true`;
 
 const UPDATE_TOOL = {
   name: "emit_updates",
@@ -543,10 +556,7 @@ const UPDATE_TOOL = {
               enum: ["high", "medium", "low"],
               description: "이 클러스터의 중요도. 프롬프트의 [impact 규칙]대로: high = 숫자가 바뀌는 것(전망치·추정치 변경, 판도를 바꿀 이벤트, 숫자로 뒷받침된 새 의견), medium = 새 정보지만 숫자 근거가 약하거나 파급이 한 회사에 그침, low = 새 의견도 숫자 변화도 없는 반복·잡담·시황 중계",
             },
-            importance_score: {
-              type: "integer",
-              description: "중요도 점수 1~10(정수). 화면 맨 위 '지금 중요한 것'은 이 점수가 높은 순으로 몇 개만 보여주므로 엄격하게 매길 것 — 하루에 9~10점은 많아야 한두 건. 10~9: 산업 전체의 전망치·판도가 실제로 바뀌는 일이고 원문에 그걸 보여주는 구체적 숫자가 있음(시장 전망치 대폭 상향·하향, 대형 규제·관세, 업계 대표 회사의 실적 충격, 수급을 바꾸는 대형 계약·증설). 8: 숫자로 뒷받침된 새로운 의견이거나 한 산업에 뚜렷한 영향을 주는 이벤트. 7~6: 새 정보지만 파급이 한 회사에 그치거나 숫자 근거가 약함. 5~4: 이미 알려진 흐름의 재확인. 3~1: 반복·시황 중계·잡담·홍보. 숫자나 구체적 사실이 없으면 6점을 넘기지 말 것",
-            },
+            checks: CHECKS_SCHEMA,
             impact_reason: {
               type: "string",
               description: "왜 이 중요도인지 10자 안팎 한마디. high/medium이면 다음 중 하나로: \"전망치 변경\", \"판도 이벤트\", \"새 의견+숫자\", \"실적·추정치 변경\", \"가격·수급 변화\", \"새 의견(숫자 없음)\", \"개별 회사 소식\". low면 \"반복\", \"잡담\", \"시황 중계\", \"홍보\" 등",
@@ -567,7 +577,7 @@ const UPDATE_TOOL = {
               description: "이 update에 속한 원문에 나온 숫자·구체적 사실을 한 줄에 하나씩 전부 옮겨 적은 목록(중요도와 상관없이 채움). 예: \"3분기 매출 1,155.6억위안(+21.6% YoY), 컨센서스 1,133.7억위안 상회\", \"TP 30만원 → 35만원\", \"GPU 32만 5천 개를 월 12.5억 달러에 임대\". 숫자·단위·회사명·제품명은 원문 표기 그대로(AI5, HBM4, $3.50/kWh — 한글로 풀어 쓰지 말 것). 원문에 숫자가 있으면 하나도 빼지 말 것. 원문에 없는 숫자를 만들지 말 것. 숫자나 구체적 사실이 전혀 없는 잡담이면 빈 배열",
             },
           },
-          required: ["indices", "existing_cluster_ref", "headline", "impact", "impact_reason", "importance_score", "targets", "note", "facts"],
+          required: ["indices", "existing_cluster_ref", "headline", "impact", "impact_reason", "checks", "targets", "note", "facts"],
         },
       },
     },
@@ -932,7 +942,7 @@ ${newLines}
 - headline은 existing_cluster_ref가 0일 때만 채울 것 — 새 클러스터의 핵심을 담은 새 한 줄 제목. 회사 단위면 회사명으로 시작, 섹터 단위면 섹터/테마명으로 시작. 원문 헤드라인을 그대로 복사하지 말고 새로 정리해서 쓸 것. 한글로 작성(한자 금지). 단 숫자는 아라비아 숫자 그대로, 영어 회사명·제품명·단위는 원문 표기 그대로 둘 것
 
 [impact 규칙]
-${IMPACT_RULES}${feedbackText}
+${IMPACT_RULES}
 
 [note 작성 규칙 — 매우 중요, 아래 형식을 반드시 지킬 것]
 note는 모든 클러스터에서 채움. impact가 low면 무슨 내용인지 한 줄이면 됨. medium/high는 아래 세 유형 중 해당하는 형식을 따르고, 유형마다 줄바꿈(\\n)으로 항목을 구분할 것:
@@ -1061,7 +1071,10 @@ ${STYLE_RULES}`;
         // (2026-11-28) "높음"은 구체적 숫자·사실이 있어야 함(기준에 적힌 조건). 가벼운 모델이 명언·잡담 글을 "높음"으로
         // 올린 적이 있어서, 숫자·사실 목록이 비어 있으면 코드에서 "중간"으로 내림
         if (impact === "high" && !facts.length) impact = "medium";
-        const score = cleanScore(u.importance_score, impact, facts.length);
+        const checks = readChecks(u.checks);
+        const score = checks ? S.scoreOf(checks, weights, facts.length > 0) : cleanScore(u.importance_score, impact, facts.length);
+        if (checks) impact = S.impactOf(score);
+        const graded = { score, checks };
 
       if (refOriginMatches) {
           const g = getOrCreateGroup(existingClusters[ref - 1]);
@@ -1071,13 +1084,13 @@ ${STYLE_RULES}`;
           g.facts.push(...facts);
           g.impacts.push(impact);
           if (reason && IMPACT_RANK[impact] >= IMPACT_RANK[g.reasonImpact || "low"]) { g.reason = reason; g.reasonImpact = impact; }
-          g.score = Math.max(g.score || 0, score);
+          if (score > (g.score || 0)) Object.assign(g, graded);
         } else if (junk) {
           // 관련 없는 글을 한 통에 몰아넣으려 한 것 → 글 하나씩 따로(설명은 섞여 있어서 못 씀. 원문은 화면에서 바로 열어 볼 수 있음)
           for (const i of idxList) newEntries.push({ idxList: [i], headline: items[i - 1].title, targets: [], impact: "low", note: "", facts: [] });
         } else {
           // 섞여 있던 것을 떼어 냈으면 점수·이유는 믿을 수 없어서 다시 보게 함
-          newEntries.push({ idxList, headline: u.headline, targets, impact, note, facts, reason, score, review: dropped > 0 });
+          newEntries.push({ idxList, headline: u.headline, targets, impact, note, facts, reason, ...graded, review: dropped > 0 });
         }
       }
 
@@ -1100,7 +1113,7 @@ ${STYLE_RULES}`;
           if (entry.note) match.note = match.note ? `${match.note}\n${entry.note}` : entry.note;
           match.facts = cleanFacts([...match.facts, ...entry.facts]);
           if (IMPACT_RANK[entry.impact] > IMPACT_RANK[match.impact]) { match.impact = entry.impact; match.reason = entry.reason; }
-          match.score = Math.max(match.score || 0, entry.score || 0);
+          if ((entry.score || 0) > (match.score || 0)) { match.score = entry.score; match.checks = entry.checks; }
         } else {
           mergedNewEntries.push({ ...entry, targets: [...entry.targets], facts: [...entry.facts] });
         }
@@ -1135,7 +1148,7 @@ ${STYLE_RULES}`;
           target.facts.push(...entry.facts);
           target.impacts.push(entry.impact);
           if (entry.reason && IMPACT_RANK[entry.impact] >= IMPACT_RANK[target.reasonImpact || "low"]) { target.reason = entry.reason; target.reasonImpact = entry.impact; }
-          target.score = Math.max(target.score || 0, entry.score || 0);
+          if ((entry.score || 0) > (target.score || 0)) { target.score = entry.score; target.checks = entry.checks; }
         } else {
           finalNewEntries.push(entry);
         }
@@ -1169,7 +1182,7 @@ ${STYLE_RULES}`;
         const mergedUpdates = [...(current.updates || [])];
         const mergedFacts = cleanFacts(g.facts);
         if (mergedNote || mergedFacts.length) {
-          mergedUpdates.push({ at: newItemsAt.toISOString(), note: mergedNote, ...(mergedFacts.length ? { facts: mergedFacts } : {}), ...(g.reason ? { reason: g.reason } : {}), ...(g.score ? { score: g.score } : {}), style: STYLE_VERSION, run_at: runAtIso });
+          mergedUpdates.push({ at: newItemsAt.toISOString(), note: mergedNote, ...(mergedFacts.length ? { facts: mergedFacts } : {}), ...(g.reason ? { reason: g.reason } : {}), ...(g.score ? { score: g.score } : {}), ...(g.checks ? { checks: g.checks } : {}), style: STYLE_VERSION, run_at: runAtIso });
         }
 
         const { error: updErr } = await sb
@@ -1207,7 +1220,7 @@ ${STYLE_RULES}`;
             targets,
             why: e.note,
             sources,
-            updates: [{ at: createdAt.toISOString(), note: e.note || "새로 감지됨", ...(e.facts.length ? { facts: e.facts } : {}), ...(e.reason ? { reason: e.reason } : {}), ...(e.score && !e.review ? { score: e.score } : {}), ...(e.review ? { needs_review: true } : { style: STYLE_VERSION }), run_at: runAtIso }],
+            updates: [{ at: createdAt.toISOString(), note: e.note || "새로 감지됨", ...(e.facts.length ? { facts: e.facts } : {}), ...(e.reason ? { reason: e.reason } : {}), ...(e.score && !e.review ? { score: e.score, ...(e.checks ? { checks: e.checks } : {}) } : {}), ...(e.review ? { needs_review: true } : { style: STYLE_VERSION }), run_at: runAtIso }],
             created_at: createdAt.toISOString(),
             updated_at: createdAt.toISOString(),
           };
@@ -1314,12 +1327,12 @@ const RESCORE_TOOL = {
             headline: { type: "string", description: "카드 제목을 문체 규칙대로 다시 쓴 것. 내용(주체·사건)은 바꾸지 말고 표기와 말투만 고칠 것" },
             impact: { type: "string", enum: ["high", "medium", "low"] },
             impact_reason: { type: "string", description: "왜 이 중요도인지 10자 안팎 한마디(예: \"전망치 변경\", \"판도 이벤트\", \"새 의견+숫자\", \"실적·추정치 변경\", \"가격·수급 변화\", \"새 의견(숫자 없음)\", \"개별 회사 소식\", \"반복\", \"잡담\", \"시황 중계\", \"홍보\")" },
-            importance_score: { type: "integer", description: "중요도 점수 1~10(정수). 화면 맨 위 '지금 중요한 것'은 이 점수가 높은 순으로 몇 개만 보여주므로 엄격하게 매길 것 — 하루에 9~10점은 많아야 한두 건. 10~9: 산업 전체의 전망치·판도가 실제로 바뀌는 일이고 원문에 그걸 보여주는 구체적 숫자가 있음(시장 전망치 대폭 상향·하향, 대형 규제·관세, 업계 대표 회사의 실적 충격, 수급을 바꾸는 대형 계약·증설). 8: 숫자로 뒷받침된 새로운 의견이거나 한 산업에 뚜렷한 영향을 주는 이벤트. 7~6: 새 정보지만 파급이 한 회사에 그치거나 숫자 근거가 약함. 5~4: 이미 알려진 흐름의 재확인. 3~1: 반복·시황 중계·잡담·홍보. 숫자나 구체적 사실이 없으면 6점을 넘기지 말 것" },
+            checks: CHECKS_SCHEMA,
             targets: { type: "array", items: { type: "string" }, description: "이 카드의 사건에 관련된 회사명·산업명. 첫 번째가 가장 대표하는 좁고 구체적인 주체" },
             note: { type: "string", description: "무슨 내용인지 1~3문장. 한글로 작성(한자 금지), 숫자는 아라비아 숫자, 영어 이름·단위는 원문 표기 그대로" },
             facts: { type: "array", items: { type: "string" }, description: "원문에 나온 숫자·구체적 사실을 한 줄에 하나씩 전부. 표기는 원문 그대로. 없으면 빈 배열" },
           },
-          required: ["index", "headline", "impact", "impact_reason", "importance_score", "note", "facts"],
+          required: ["index", "headline", "impact", "impact_reason", "checks", "note", "facts"],
         },
       },
     },
@@ -1436,12 +1449,12 @@ async function rescoreOldClusters(sb, apiKey) {
   }).join("\n\n");
 
   const prompt = `당신은 증권사 애널리스트를 돕는 리서치 어시스턴트입니다. 아래 [카드]는 텔레그램 글을 이미 묶어서 정리해 둔 것입니다.
-카드마다 원문을 다시 읽고 중요도(impact)·점수(importance_score)·이유(impact_reason)·설명(note)·숫자 목록(facts)을 새로 매겨서 rescore_cards 도구로 반환하세요.
+카드마다 원문을 다시 읽고 중요도(impact)·체크 항목(checks)·이유(impact_reason)·설명(note)·숫자 목록(facts)을 새로 매겨서 rescore_cards 도구로 반환하세요.
 카드 ${pending.length}개 전부를 빠짐없이 반환할 것.
 매우 중요: 카드마다 "제목"이 그 카드의 주제다(제목이 "아직 없음"인 카드는 원문이 주제이고, headline을 "주어 + 무슨 일 + 핵심 숫자"로 새로 지을 것). note·facts·headline은 반드시 그 제목의 주제에 대해서만 쓸 것. 원문에 다른 뉴스가 섞여 있어도 제목과 상관없는 내용은 전부 무시하고, 다른 주제로 바꿔 쓰지 말 것. "여러 뉴스를 모은 브리핑임" 같은 글 자체에 대한 설명은 금지.
 
 [impact 규칙]
-${IMPACT_RULES}${feedbackText}
+${IMPACT_RULES}
 
 [글쓰기 규칙]
 - note: 무슨 내용인지. 원문에 없는 내용을 지어내지 말 것. 쓰는 법은 아래 문체 규칙
@@ -1487,8 +1500,10 @@ ${cardLines}`;
     const reason = r && typeof r.impact_reason === "string" && r.impact_reason.trim()
       ? r.impact_reason.replace(/\s+/g, " ").trim().slice(0, 30) : "다시 봄";
     const hadFacts = facts.length || (c.updates || []).some(u => u && Array.isArray(u.facts) && u.facts.length);
-    const score = cleanScore(r && r.importance_score, impact, hadFacts ? 1 : 0);
-    const updates = [...kept, { at: c.updated_at, note, ...(facts.length ? { facts } : {}), reason, score, style: STYLE_VERSION, run_at: runAtIso, rescored: true,
+    const checks = readChecks(r.checks);
+    const score = checks ? S.scoreOf(checks, weights, !!hadFacts) : cleanScore(r.importance_score, impact, hadFacts ? 1 : 0);
+    if (checks) impact = S.impactOf(score);
+    const updates = [...kept, { at: c.updated_at, note, ...(facts.length ? { facts } : {}), reason, score, ...(checks ? { checks } : {}), style: STYLE_VERSION, run_at: runAtIso, rescored: true,
       ...(rawIds.has(c.id) ? { retitled: true } : {}) }];
     const newHead = r && typeof r.headline === "string" ? r.headline.replace(/\s+/g, " ").trim() : "";
     // 새 제목은 지금 제목과 닮았을 때만 받음(표기·말투만 고친 것). 주제가 바뀐 제목은 버림
@@ -1511,32 +1526,94 @@ ${cardLines}`;
   return pending.length;
 }
 
-// ── 사용자 표시(▲/▼)를 AI에게 예시로 보여주기(2026-11-29 추가) ─────────────────
-// 사용자: "내가 필요로 하는 내용이 더 위로 잘 올라오게". 화면의 ▲(더 중요)/▼(덜 중요)는 /api/admin이 카드 updates에
-// {feedback:"up"|"down"}으로 남김. 최근 14일 표시 중 최근 것부터 몇 개씩을 모든 점수 매기기 프롬프트에 "이 사람의 실제 기준"으로 붙임.
-const FEEDBACK_DAYS = 14;
-const FEEDBACK_EXAMPLES = 12; // 위·아래 각각
-let feedbackText = "";
+// ── 체크 항목 채우기(2026-11-30) ─────────────────────────────────────
+// 방식을 바꾸기 전에 만든 카드는 체크 항목이 없음. ▲/▼ 표시한 카드(날짜 상관없이)를 먼저 채워야 학습이 되고,
+// 그다음 오늘 카드 중 6점 이상을 채움(낮은 카드까지 하면 Gemini 무료 한도를 많이 씀). 두 번 빠뜨리면 포기.
+const FILL_BATCH = 20;
 const aiScoreOf = c => Math.max(0, ...(c.updates || []).filter(u => u && !u.feedback).map(u => u.score || 0));
-async function loadFeedback(sb) {
-  const since = new Date(Date.now() - FEEDBACK_DAYS * 864e5).toISOString();
-  const pick = async vote => {
-    const { data, error } = await sb.from("clusters").select("headline, updates, updated_at")
-      .gte("updated_at", since).contains("updates", [{ feedback: vote }]).order("updated_at", { ascending: false }).limit(FEEDBACK_EXAMPLES);
+const FILL_TOOL = {
+  name: "check_cards",
+  description: "카드마다 중요도 체크 항목에 답한다. 받은 카드 전부를 빠짐없이 반환할 것.",
+  input_schema: {
+    type: "object",
+    properties: { cards: { type: "array", items: { type: "object",
+      properties: { index: { type: "integer", description: "[카드] 목록의 번호" }, checks: CHECKS_SCHEMA },
+      required: ["index", "checks"] } } },
+    required: ["cards"],
+  },
+};
+// 검사·채우기에 같이 쓰는 카드 설명(제목·설명·숫자·원문 앞부분)
+async function describeCards(sb, cards) {
+  const urls = [...new Set(cards.flatMap(c => (c.sources || []).slice(0, 2).map(s => s.url)).filter(Boolean))];
+  const textByUrl = new Map();
+  if (urls.length) {
+    const { data: its, error } = await sb.from("items").select("url, title, summary").in("url", urls);
     if (error) throw error;
-    return data || [];
-  };
-  try {
-    const [up, down] = await Promise.all([pick("up"), pick("down")]);
-    if (!up.length && !down.length) return "";
-    const line = c => `  · "${String(c.headline).slice(0, 90)}" (AI가 준 점수 ${aiScoreOf(c) || "?"}점)`;
-    return `\n\n[사용자가 직접 고친 예시 — 이 사람의 실제 기준. 가장 믿을 만한 기준이니 비슷한 글은 이 방향으로 매길 것]` +
-      (up.length ? `\n- "더 중요하다"고 표시한 것(이런 글은 점수를 더 높게):\n${up.map(line).join("\n")}` : "") +
-      (down.length ? `\n- "덜 중요하다"고 표시한 것(이런 글은 점수를 더 낮게):\n${down.map(line).join("\n")}` : "");
-  } catch (err) {
-    console.error("사용자 표시 읽기 실패(무시):", err.message);
-    return "";
+    for (const it of its || []) textByUrl.set(it.url, { title: String(it.title || ""), text: String(it.summary || it.title || "").replace(/\s+/g, " ").trim() });
   }
+  return cards.map((c, i) => {
+    const last = [...(c.updates || [])].reverse().find(u => u && String(u.note || "").trim());
+    const facts = [...new Set((c.updates || []).flatMap(u => (u && u.facts) || []))].slice(0, 12);
+    const srcs = (c.sources || []).slice(0, 2).map(s => `   원문: ${sourceTextFor(s, textByUrl.get(s.url)).slice(0, 600)}`).join("\n");
+    return `${i + 1}. 제목: ${c.headline} (다룬 채널 ${new Set((c.sources || []).map(s => s.source)).size}곳)\n` +
+      `   설명: ${String((last && last.note) || c.why || "").replace(/\s+/g, " ").slice(0, 300)}\n` +
+      (facts.length ? `   숫자: ${facts.join(" / ").slice(0, 500)}\n` : "") + srcs;
+  }).join("\n\n");
+}
+export async function fillChecks(sb, apiKey) {
+  const cols = "id, day_key, headline, impact, why, sources, updates, updated_at";
+  const missing = c => !S.cardScore(c, weights) && !(c.updates || []).some(u => u && u.check_miss >= 2);
+  const found = [];
+  for (const vote of ["up", "down"]) {
+    const { data, error } = await sb.from("clusters").select(cols)
+      .contains("updates", [{ feedback: vote }]).order("updated_at", { ascending: false }).limit(500);
+    if (error) throw error;
+    found.push(...(data || []).filter(missing));
+  }
+  if (found.length < FILL_BATCH) {
+    const { data, error } = await sb.from("clusters").select(cols).eq("day_key", kstDayKey(new Date()))
+      .order("updated_at", { ascending: false }).limit(1000);
+    if (error) throw error;
+    found.push(...(data || []).filter(c => missing(c) && aiScoreOf(c) >= 6 && !found.some(f => f.id === c.id))
+      .sort((a, b) => aiScoreOf(b) - aiScoreOf(a)));
+  }
+  const pending = found.slice(0, FILL_BATCH);
+  if (!pending.length) return 0;
+  const prompt = `당신은 전 산업을 커버하는 증권사 애널리스트를 돕는 리서치 어시스턴트입니다. 아래 [카드]마다 원문을 읽고 체크 항목(checks)에 답해서 check_cards 도구로 반환하세요.
+카드 ${pending.length}개 전부를 빠짐없이 반환할 것.
+
+[중요도 기준]
+${IMPACT_RULES}
+
+[카드]
+${await describeCards(sb, pending)}`;
+  const { args, finishReason } = await callGemini(apiKey, FILL_TOOL, prompt, MAX_TOKENS);
+  const byIndex = new Map(((args && args.cards) || []).filter(r => readChecks(r.checks)).map(r => [r.index, readChecks(r.checks)]));
+  if (!byIndex.size) throw new Error(`체크 항목 응답이 비어 있음(${finishReason})`);
+  const runAtIso = new Date().toISOString();
+  let filled = 0;
+  for (let i = 0; i < pending.length; i++) {
+    // AI를 기다리는 사이에 ▲/▼를 눌렀을 수 있어서 저장 직전에 다시 읽음
+    const { data: c, error } = await sb.from("clusters").select(cols).eq("id", pending[i].id).maybeSingle();
+    if (error) throw error;
+    if (!c) continue;
+    const checks = byIndex.get(i + 1);
+    let patch;
+    if (checks) {
+      const entry = { at: c.updated_at, checks, filled: true, run_at: runAtIso };
+      const updates = [...(c.updates || []), entry];
+      entry.score = S.cardScore({ ...c, updates }, weights).score;
+      patch = { updates, impact: S.impactOf(entry.score) };
+      filled++;
+    } else {
+      const ups = c.updates || [];
+      patch = { updates: ups.map((u, k) => k === ups.length - 1 ? { ...u, check_miss: (u.check_miss || 0) + 1 } : u) };
+    }
+    const { error: upErr } = await sb.from("clusters").update(patch).eq("id", c.id);
+    if (upErr) throw upErr;
+  }
+  console.log(`체크 항목 ${filled}/${pending.length}개 채움`);
+  return filled;
 }
 
 // ── 상위 후보 한 번 더 검사(2026-11-29 추가) ─────────────────────────────
@@ -1558,14 +1635,10 @@ const VERIFY_TOOL = {
           type: "object",
           properties: {
             index: { type: "integer", description: "[카드] 목록의 번호" },
-            number_changed: { type: "boolean", description: "전망치·추정치·가격·실적·계획 같은 숫자가 실제로 '이전 → 이후'로 바뀌었거나 처음 나온 구체적 숫자가 있는가" },
-            big_event: { type: "boolean", description: "규제·관세·판결·대형 계약·M&A·공급 차질처럼 산업 판도를 바꿀 사건인가" },
-            repeat: { type: "boolean", description: "이미 알려진 얘기를 다시 전한 것(재전달·정리·요약 영상 등)인가" },
-            opinion_only: { type: "boolean", description: "근거 숫자 없이 의견·전망·감상만 있는가" },
-            score: { type: "integer", description: "검사 후 최종 점수 1~10. 10~9: 산업 전체의 숫자·판도가 실제로 바뀌고 그 숫자가 원문에 있음. 8: 숫자로 뒷받침된 새 의견이나 한 산업에 뚜렷한 영향. 7 이하: 그보다 약함" },
+            checks: CHECKS_SCHEMA,
             reason: { type: "string", description: "판정 이유 한마디(15자 안팎)" },
           },
-          required: ["index", "number_changed", "big_event", "repeat", "opinion_only", "score", "reason"],
+          required: ["index", "checks", "reason"],
         },
       },
     },
@@ -1590,30 +1663,15 @@ export async function verifyTopCards(sb, apiKey) {
   };
   const pending = (rows || []).filter(needs).sort((a, b) => aiScoreOf(b) - aiScoreOf(a)).slice(0, VERIFY_BATCH);
   if (!pending.length) return 0;
-  const urls = [...new Set(pending.flatMap(c => (c.sources || []).slice(0, 2).map(s => s.url)).filter(Boolean))];
-  const textByUrl = new Map();
-  if (urls.length) {
-    const { data: its, error: itErr } = await sb.from("items").select("url, title, summary").in("url", urls);
-    if (itErr) throw itErr;
-    for (const it of its || []) textByUrl.set(it.url, { title: String(it.title || ""), text: String(it.summary || it.title || "").replace(/\s+/g, " ").trim() });
-  }
-  const cardLines = pending.map((c, i) => {
-    const last = [...(c.updates || [])].reverse().find(u => u && String(u.note || "").trim());
-    const facts = [...new Set((c.updates || []).flatMap(u => (u && u.facts) || []))].slice(0, 12);
-    const srcs = (c.sources || []).slice(0, 2).map(s => `   원문: ${sourceTextFor(s, textByUrl.get(s.url)).slice(0, 600)}`).join("\n");
-    return `${i + 1}. 제목: ${c.headline} (지금 점수 ${aiScoreOf(c)}점, 다룬 채널 ${new Set((c.sources || []).map(s => s.source)).size}곳)\n` +
-      `   설명: ${String((last && last.note) || c.why || "").replace(/\s+/g, " ").slice(0, 300)}\n` +
-      (facts.length ? `   숫자: ${facts.join(" / ").slice(0, 500)}\n` : "") + srcs;
-  }).join("\n\n");
+  const cardLines = await describeCards(sb, pending);
   const prompt = `당신은 전 산업을 커버하는 증권사 리서치센터장입니다. 아래 [카드]는 다른 AI가 "오늘 가장 중요하다"며 8점 이상을 준 후보입니다.
-화면 맨 위에는 이 중 일부만 하루 종일 남으므로, 후하게 준 점수를 엄격하게 다시 검사해서 verify_top_cards 도구로 반환하세요.
-- 질문: "이 글을 읽고 나서 바꿔야 할 숫자(전망·추정·가정)가 있는가?" 없으면 8점 미만
-- 이미 알려진 얘기의 재전달·정리면 5점 이하, 근거 숫자 없는 의견·전망이면 7점 이하
+화면 맨 위에는 이 중 일부만 하루 종일 남으므로, 체크 항목(checks)을 처음부터 엄격하게 다시 답해서 verify_top_cards 도구로 반환하세요.
+- 질문: "이 글을 읽고 나서 바꿔야 할 숫자(전망·추정·가정)가 있는가?" 없으면 forecast는 false
+- 이미 알려진 얘기의 재전달·정리면 repeat, 근거 숫자 없는 의견·전망이면 opinion을 true로
 - 산업을 가리지 말 것: 반도체·AI라고 더 주지 말고, 소비·금융·에너지·산업재·바이오·정책도 같은 기준
-- 9~10점은 오늘 전체에서 많아야 두세 건
 
 [중요도 기준]
-${IMPACT_RULES}${feedbackText}
+${IMPACT_RULES}
 
 [카드]
 ${cardLines}`;
@@ -1627,14 +1685,12 @@ ${cardLines}`;
   let lowered = 0;
   for (let i = 0; i < pending.length; i++) {
     const c = pending[i], r = byIndex.get(i + 1);
-    if (!r) continue; // 빠뜨린 카드는 다음에 다시
-    let score = Number.isFinite(Number(r.score)) ? Math.max(1, Math.min(10, Math.round(Number(r.score)))) : aiScoreOf(c);
-    if (r.repeat) score = Math.min(score, 5);
-    if (r.opinion_only && !r.number_changed) score = Math.min(score, 7);
-    if (!r.number_changed && !r.big_event) score = Math.min(score, 7);
+    const checks = r && readChecks(r.checks);
+    if (!checks) continue; // 빠뜨린 카드는 다음에 다시
+    const score = S.scoreOf(checks, weights, (c.updates || []).some(u => u && Array.isArray(u.facts) && u.facts.length));
     const reason = typeof r.reason === "string" ? r.reason.replace(/\s+/g, " ").trim().slice(0, 30) : "";
-    const updates = [...(c.updates || []), { at: c.updated_at, verified: true, score, ...(reason ? { verify_reason: reason } : {}), run_at: runAtIso, model: lastModelUsed }];
-    const { error: upErr } = await sb.from("clusters").update({ updates }).eq("id", c.id);
+    const updates = [...(c.updates || []), { at: c.updated_at, verified: true, score, checks, ...(reason ? { verify_reason: reason } : {}), run_at: runAtIso, model: lastModelUsed }];
+    const { error: upErr } = await sb.from("clusters").update({ updates, impact: S.impactOf(score) }).eq("id", c.id);
     if (upErr) throw upErr;
     if (score < aiScoreOf(c)) lowered++;
   }
@@ -1694,7 +1750,8 @@ export default async function handler(req, res) {
   const capture = { status(c) { code = c; return capture; }, json(j) { body = j; } };
   try {
     modelCandidates = null; modelDb = sb; lastModelUsed = "";
-    feedbackText = await loadFeedback(sb);
+    try { weights = await trainAndSave(sb); }
+    catch (err) { weights = S.BASE_WEIGHTS; console.error("▲/▼ 학습 실패(무시):", err.message); }
     await summarizeCore(req, capture, sb, GEMINI_API_KEY);
     // 새 글 정리가 밀려 있지 않을 때만 옛 카드를 한 묶음 다시 봄. 여기서 실패해도 새 글 정리 결과에는 영향 없게 따로 감쌈
     if (code === 200) {
@@ -1704,6 +1761,8 @@ export default async function handler(req, res) {
     if (code === 200 && !body.has_more_backlog) {
       try { rescored = await rescoreOldClusters(sb, GEMINI_API_KEY); }
       catch (err) { console.error("옛 카드 다시 보기 실패(무시):", err.message); }
+      try { if (await fillChecks(sb, GEMINI_API_KEY)) weights = await trainAndSave(sb); }
+      catch (err) { console.error("체크 항목 채우기 실패(무시):", err.message); }
       try { verified = await verifyTopCards(sb, GEMINI_API_KEY); }
       catch (err) { console.error("상위 후보 검사 실패(무시):", err.message); }
     }
