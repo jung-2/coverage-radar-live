@@ -8,7 +8,7 @@ const MAX_VOTES = 500; // ▲·▼ 각각 최근 것부터
 export async function trainAndSave(sb) {
   const pick = async vote => {
     const { data, error } = await sb.from("clusters").select("id, sources, updates, updated_at")
-      .contains("updates", [{ feedback: vote }]).order("updated_at", { ascending: false }).limit(MAX_VOTES);
+      .contains("updates", JSON.stringify([{ feedback: vote }])).order("updated_at", { ascending: false }).limit(MAX_VOTES);
     if (error) throw error;
     return (data || []).map(c => ({ c, up: vote === "up" }));
   };

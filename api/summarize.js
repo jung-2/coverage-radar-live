@@ -1566,7 +1566,7 @@ export async function fillChecks(sb, apiKey) {
   const found = [];
   for (const vote of ["up", "down"]) {
     const { data, error } = await sb.from("clusters").select(cols)
-      .contains("updates", [{ feedback: vote }]).order("updated_at", { ascending: false }).limit(500);
+      .contains("updates", JSON.stringify([{ feedback: vote }])).order("updated_at", { ascending: false }).limit(500);
     if (error) throw error;
     found.push(...(data || []).filter(missing));
   }

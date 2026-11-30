@@ -12,7 +12,8 @@ export function makeDb() {
     lt(c, v) { this.filters.push(r => r[c] != null && r[c] < v); return this; }
     in(c, vs) { this.filters.push(r => vs.includes(r[c])); return this; }
     // jsonb 배열 포함(@>) — 원소가 객체면 그 키들이 다 같은 원소가 하나라도 있으면 맞음
-    contains(c, vs) { this.filters.push(r => (vs || []).every(v => (r[c] || []).some(x => x && typeof v === "object" ? Object.entries(v).every(([k, val]) => x[k] === val) : x === v))); return this; }
+    // 실제 supabase-js는 객체가 든 배열을 그대로 주면 DB가 "invalid input syntax for type json" 오류를 냄 → jsonb는 JSON 문자열로 줘야 함
+    contains(c, raw) { if (Array.isArray(raw) && raw.some(v => v && typeof v === "object")) throw new Error("invalid input syntax for type json"); const vs = typeof raw === "string" ? JSON.parse(raw) : raw; this.filters.push(r => (vs || []).every(v => (r[c] || []).some(x => x && typeof v === "object" ? Object.entries(v).every(([k, val]) => x[k] === val) : x === v))); return this; }
     order(c, { ascending = true } = {}) { this.orders.push([c, ascending]); return this; }
     limit(n) { this.max = n; return this; }
     maybeSingle() { this.one = true; return this; }
