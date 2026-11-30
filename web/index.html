@@ -639,6 +639,7 @@ function learnLine(){
   const changed = RadarScore.ITEMS.filter(i => Math.abs((learn.weights[i.key] ?? i.w) - i.w) >= 0.1)
     .map(i => `${i.label} ${i.w} → ${learn.weights[i.key]}`).join(", ");
   return `<div class="hot-learn">내 표시 ${t.up + t.down}개로 학습${t.waiting ? ` (${t.waiting}개는 채점 대기)` : ""} · 안 보여준 표시 맞히기: 학습 전 ${hit(t.base)} → 학습 후 ${hit(t.learned)}`
+    + (t.applied ? " · 학습한 가중치 적용 중" : " · 아직 더 낫지 않아서 처음 가중치 사용 중")
     + `${changed ? `<br>바뀐 가중치: ${esc(changed)}` : ""}</div>`;
 }
 const clusterByUrl = new Map();

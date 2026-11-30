@@ -20,7 +20,7 @@
   const HOT = 8;            // 이 점수 이상이면 "높음"
   const MAX_SHIFT = 1.5;    // 학습해도 처음 값에서 이만큼까지만 움직임
   const PRIOR = 8;          // 처음 값을 지키는 힘(대략 표시 8개 분량) — 표시가 적을 때 크게 흔들리지 않게
-  const TARGET_UP = 8.5, TARGET_DOWN = 6;
+  const TARGET_UP = 8.5, TARGET_DOWN = 7.5; // 기준선(8점)에서 위아래 대칭 — ▼ 목표를 6점으로 뒀더니 모든 가중치가 같이 내려갔음
 
   const cleanChecks = raw => KEYS.filter(k => Array.isArray(raw) ? raw.includes(k) : !!(raw && raw[k] === true));
   const weightOf = (w, k) => Number.isFinite(w[k]) ? w[k] : BASE_WEIGHTS[k];
@@ -63,7 +63,7 @@
     return [`기본 ${BASE}`, ...ITEMS.filter(i => checks.includes(i.key)).map(i => `${i.label} ${n(weightOf(w, i.key))}`)].join(" · ");
   }
 
-  // 학습: ▲ 카드는 8.5점 이상, ▼ 카드는 6점 이하가 되도록 가중치를 조금씩 옮김(처음 값에서 멀어질수록 벌점).
+  // 학습: ▲ 카드는 8.5점 이상, ▼ 카드는 7.5점 이하가 되도록 가중치를 조금씩 옮김(처음 값에서 멀어질수록 벌점).
   // 예시 하나 = {checks, hasFacts, bonus, up}. 매번 전체 표시로 처음부터 다시 계산해서, 표시를 지우면 영향도 사라짐.
   // ▲와 ▼ 개수가 크게 다르면 적은 쪽 하나를 최대 3배로 쳐서 한쪽으로만 쏠리지 않게 함.
   function train(examples) {

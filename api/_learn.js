@@ -18,8 +18,12 @@ export async function trainAndSave(sb) {
     const r = S.cardScore(c, S.BASE_WEIGHTS);
     return r && { checks: r.checks, hasFacts: r.hasFacts, bonus: S.channelBonus(c), up };
   }).filter(Boolean);
-  const weights = S.train(examples);
-  const note = JSON.stringify({ weights, stats: { ...S.evaluate(examples), waiting: voted.length - examples.length } });
+  // 안전장치: 배울 때 안 보여준 표시를 처음 가중치보다 더 잘 맞힐 때만 새 가중치를 씀(▲·▼ 맞힌 비율의 합으로 비교)
+  const stats = S.evaluate(examples);
+  const rate = x => x.upHit / (stats.up || 1) + x.downHit / (stats.down || 1);
+  const applied = rate(stats.learned) > rate(stats.base);
+  const weights = applied ? S.train(examples) : { ...S.BASE_WEIGHTS };
+  const note = JSON.stringify({ weights, stats: { ...stats, applied, waiting: voted.length - examples.length } });
   const { data: row } = await sb.from("status").select("id, last_note").eq("id", LEARN_ID).maybeSingle();
   if (!row || row.last_note !== note) {
     const { error } = await sb.from("status").upsert(

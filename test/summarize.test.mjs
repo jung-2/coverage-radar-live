@@ -420,14 +420,15 @@ test("▲/▼를 누르면 가중치가 실제로 바뀌어 status id 5에 저�
   const S = globalThis.RadarScore;
   const at = new Date(NOW - 3600e3).toISOString();
   const card = (id, checks) => ({ id, headline: `카드${id}`, sources: [], updates: [{ at, note: "n", facts: ["f"], checks }] });
-  for (let i = 1; i <= 6; i++) db.DB.clusters.push(card(i, ["number", "industry"]), card(i + 10, ["forecast", "event"]));
-  for (let i = 1; i <= 6; i++) { await callAdmin({ action: "vote", id: i, vote: "up" }); await callAdmin({ action: "vote", id: i + 10, vote: "down" }); }
+  for (let i = 1; i <= 24; i++) db.DB.clusters.push(card(i, ["number", "industry"]), card(i + 100, ["forecast", "event", "big"]));
+  for (let i = 1; i <= 24; i++) { await callAdmin({ action: "vote", id: i, vote: "up" }); await callAdmin({ action: "vote", id: i + 100, vote: "down" }); }
   const learned = JSON.parse(db.DB.status.find(r => r.id === 5).last_note);
   assert.ok(learned.weights.industry > S.BASE_WEIGHTS.industry, "▲가 몰린 항목은 올라감");
   assert.ok(learned.weights.forecast < S.BASE_WEIGHTS.forecast, "▼가 몰린 항목은 내려감");
   assert.ok(S.scoreOf(["number", "industry"], learned.weights, true) > S.scoreOf(["number", "industry"], S.BASE_WEIGHTS, true));
-  assert.equal(learned.stats.up, 6);
-  for (let i = 1; i <= 6; i++) { await callAdmin({ action: "vote", id: i, vote: "clear" }); await callAdmin({ action: "vote", id: i + 10, vote: "clear" }); }
+  assert.equal(learned.stats.up, 24);
+  assert.equal(learned.stats.applied, true, "안 보여준 표시를 더 잘 맞힐 때만 적용");
+  for (let i = 1; i <= 24; i++) { await callAdmin({ action: "vote", id: i, vote: "clear" }); await callAdmin({ action: "vote", id: i + 100, vote: "clear" }); }
   assert.deepEqual(JSON.parse(db.DB.status.find(r => r.id === 5).last_note).weights, S.BASE_WEIGHTS);
 });
 
