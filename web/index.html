@@ -1293,8 +1293,16 @@ async function loadClusters(){
   // 어제 0시 이후에 한 번이라도 갱신된 카드 전부(예전엔 만든 날짜가 오늘/어제인 것만 불러서, 그 전에 만들어졌다가
   // 어제·오늘 글이 합쳐진 카드는 "정리 대기"로 잘못 보일 수 있었음). 화면에는 만든 날짜가 오늘/어제인 것만 나옴.
   const since = yesterdayStartIso();
-  const {data} = await sb.from("clusters").select("*").gte("updated_at", since).order("updated_at",{ascending:false}).limit(1000);
-  allClusters = data || [];
+  // 서버가 한 번에 1000개까지만 줘서, 카드가 1000개를 넘으면 오래된 카드에 들어간 글이 "정리 대기"로 잘못 보였음 → 1000개씩 끊어서 다 받음
+  const rows = [];
+  for (let from = 0; from < 10000; from += 1000){
+    const {data, error} = await sb.from("clusters").select("*").gte("updated_at", since)
+      .order("updated_at",{ascending:false}).order("id",{ascending:false}).range(from, from+999);
+    if (error || !data) break;
+    rows.push(...data);
+    if (data.length < 1000) break;
+  }
+  allClusters = rows;
   clusterByUrl.clear();
   for (const c of allClusters) for (const s of (c.sources || [])) if (s && s.url) clusterByUrl.set(s.url, c);
   cachedTodayClusters = allClusters.filter(c=>c.day_key===cachedTodayKey);
