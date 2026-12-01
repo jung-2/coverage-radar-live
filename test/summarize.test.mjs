@@ -461,3 +461,28 @@ test("높음 8점 이상 후보는 한 번 더 검사해서, 반복·숫자 없�
   await press(true);
   assert.equal(verifyPrompts.length, 1, "한 번 검사한 카드는 새 점수가 붙기 전엔 다시 안 봄");
 });
+
+test("자동 실행은 AI 하루 한도를 나눠 씀: 몫을 넘으면 이번 차례 AI를 건너뛰고, 버튼은 막지 않음", async () => {
+  const { aiAllowance, quotaDay, DAILY_AI_BUDGET } = await import("../api/summarize.js");
+  assert.equal(aiAllowance(0), 30);
+  assert.equal(aiAllowance(1), DAILY_AI_BUDGET);
+  const { day, frac } = quotaDay();
+  db.DB.items.push(tgItem(1, microIso(NOW - 60e3)));
+  db.DB.status.push({ id: 6, last_run_at: new Date().toISOString(), last_note: JSON.stringify({ day, used: aiAllowance(frac) }) });
+  const res = { status(c) { this.code = c; return this; }, json() {} };
+  await handler({ method: "POST", body: { run_at: new Date().toISOString(), auto: true } }, res);
+  assert.equal(geminiCalls, 0, "자동 실행은 AI를 안 부름");
+  assert.match(db.DB.status.find(r => r.id === 3).last_note, /AI 한도 나눠 쓰는 중/);
+  const r = await press(false); // 버튼
+  assert.equal(r.code, 200);
+  assert.equal(clusterUrls().length, 1);
+});
+
+test("자동 실행은 AI 호출 수를 status id 6에 세어 둠", async () => {
+  db.DB.items.push(tgItem(1, microIso(NOW - 60e3)));
+  const res = { status(c) { this.code = c; return this; }, json() {} };
+  await handler({ method: "POST", body: { run_at: new Date().toISOString(), auto: true } }, res);
+  const saved = JSON.parse(db.DB.status.find(r => r.id === 6).last_note);
+  assert.ok(saved.used >= 1);
+  assert.match(db.DB.status.find(r => r.id === 3).last_note, /AI 오늘 \d+\/450회/);
+});

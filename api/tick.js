@@ -29,7 +29,7 @@ export default async function handler(req, res) {
   // 요약은 summarize.js 핸들러를 그대로 부름(잠금·이어서 처리·재시도 전부 그쪽에 있음)
   let code = 200, body = {};
   const capture = { status(c) { code = c; return capture; }, json(j) { body = j; } };
-  await summarize({ method: "POST", body: { run_at: new Date().toISOString() } }, capture);
+  await summarize({ method: "POST", body: { run_at: new Date().toISOString(), auto: true } }, capture);
 
   res.status(200).json({ collect, summarize: { code, ...body } });
 }

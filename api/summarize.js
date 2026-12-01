@@ -638,6 +638,39 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 // 후보 모델을 순서대로 써 봄: 없는 모델(404), 한도 초과(429), 서버가 바쁨(503 등)이면 다음 모델로. 마지막 후보의 오류는 그대로 던짐.
 let modelCandidates = null; // 이번 실행에서 쓸 후보(처음 AI를 부를 때 한 번만 정함)
 let modelDb = null;
+
+// ── AI 하루 한도 나눠 쓰기(2026-12-01 추가) ──────────────────────────
+// 1분마다 자동으로 돌게 바꾼 뒤(2026-11-30) 실행마다 AI를 3~6번씩 불러서, 무료 하루 한도(flash-lite 500회)를
+// 오전 10시 반에 다 써 버리고 오후 5시 초기화까지 카드 정리가 통째로 멈췄음. 지금은 하루치 호출 목표를
+// 하루(미국 서부 자정 = 한국 오후 4~5시 초기화) 전체에 고르게 나눠서, 지금까지 쓸 수 있는 몫을 넘으면 자동 실행은
+// 이번 차례 AI를 건너뜀(수집은 계속, 밀린 글은 다음 차례에 몰아서 정리). "지금 업데이트" 버튼은 막지 않음.
+// 사용 횟수는 status id 6 줄에 {"day","used"}로 저장.
+const BUDGET_ID = 6;
+export const DAILY_AI_BUDGET = 450; // 하루 AI 호출 목표(flash-lite 무료 500회보다 조금 적게)
+const BUDGET_BURST = 30;            // 하루 시작 직후에도 쓸 수 있는 여유분
+const EXTRA_RESERVE = 10;           // 옛 카드 다시 보기 같은 부가 작업은 새 글 몫을 이만큼 남겨 두고만 함
+let aiUsed = 0, budgetDay = "", autoMode = false;
+export function quotaDay(now = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit",
+    day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(now).map(x => [x.type, x.value]));
+  return { day: `${p.year}-${p.month}-${p.day}`, frac: (Number(p.hour) * 60 + Number(p.minute)) / 1440 };
+}
+export function aiAllowance(frac) { return Math.min(DAILY_AI_BUDGET, Math.floor(DAILY_AI_BUDGET * frac) + BUDGET_BURST); }
+const aiRoom = () => aiAllowance(quotaDay().frac) - aiUsed; // 지금까지 몫에서 남은 호출 수
+async function loadBudget(sb) {
+  const { day } = quotaDay();
+  budgetDay = day; aiUsed = 0;
+  try {
+    const { data: row } = await sb.from("status").select("last_note").eq("id", BUDGET_ID).maybeSingle();
+    const saved = JSON.parse((row && row.last_note) || "{}");
+    if (saved.day === day) aiUsed = Number(saved.used) || 0;
+  } catch (err) { console.error("AI 사용 횟수 읽기 실패(무시):", err.message); }
+}
+async function saveBudget(sb) {
+  const { error } = await sb.from("status").upsert(
+    { id: BUDGET_ID, last_run_at: new Date().toISOString(), last_note: JSON.stringify({ day: budgetDay, used: aiUsed }) }, { onConflict: "id" });
+  if (error) console.error("AI 사용 횟수 저장 실패(무시):", error.message);
+}
 async function callGemini(apiKey, tool, prompt, maxTokens) {
   if (!modelCandidates) modelCandidates = await resolveModels(modelDb, apiKey);
   const now = Date.now();
@@ -652,6 +685,8 @@ async function callGemini(apiKey, tool, prompt, maxTokens) {
     } catch (err) {
       // (2026-11-28) 503("지금 이 모델에 요청이 몰림")도 다음 모델로 넘김 — 새 flash 모델이 503만 계속 내서 배포 직후 요약이 통째로 멈췄었음
       const skippable = [404, 429, 500, 502, 503, 504, 599].includes(err.status); // 599 = 시간 초과·연결 실패(아래에서 붙임)
+      // 마지막 후보까지 하루 한도를 다 쓴 거면 오늘 몫을 꽉 찬 것으로 적어서, 초기화 전까지 자동 실행이 헛되이 부르지 않게 함
+      if (i === order.length - 1 && err.daily) aiUsed = Math.max(aiUsed, DAILY_AI_BUDGET);
       if (!skippable || i === order.length - 1) throw err;
       await markModelBad(modelDb, order[i]);
       console.error(`${order[i]} 사용 불가(${err.status}) — ${order[i + 1]}(으)로 넘어감`);
@@ -689,6 +724,7 @@ async function callGeminiModel(MODEL, apiKey, tool, prompt, maxTokens, timeoutMs
     if (apiRes.ok) {
       const json = await apiRes.json();
       const cand = (json.candidates || [])[0] || {};
+      aiUsed++;
       const call = (cand.content?.parts || []).find(p => p.functionCall?.name === tool.name);
       return { args: call?.functionCall?.args || null, finishReason: cand.finishReason || "알수없음" };
     }
@@ -698,9 +734,10 @@ async function callGeminiModel(MODEL, apiKey, tool, prompt, maxTokens, timeoutMs
       await new Promise(r => setTimeout(r, waits[attempt]));
       continue;
     }
-    const hint = apiRes.status === 429 ? " (무료 한도 초과 — 잠시 후, 하루 한도면 한국 시간 오후 4~5시 이후 다시 시도)" : "";
+    const hint = apiRes.status === 429 ?" (무료 한도 초과 — 잠시 후, 하루 한도면 한국 시간 오후 4~5시 이후 다시 시도)" : "";
     const apiErr = new Error(`Gemini API 오류 ${apiRes.status}${hint}: ${errBody.slice(0, 500)}`);
     apiErr.status = apiRes.status;
+    apiErr.daily = apiRes.status === 429 && /per ?day/i.test(errBody);
     throw apiErr;
   }
 }
@@ -864,6 +901,7 @@ async function summarizeCore(req, res, sb, GEMINI_API_KEY) {
     while (true) {
       if (batchesRun >= MAX_BATCHES) { stoppedReason = "batch_cap"; break; }
       if (Date.now() - startedAt > TIME_BUDGET_MS) { stoppedReason = "time_budget"; break; }
+      if (autoMode && aiRoom() <= 0) { stoppedReason = "ai_budget"; break; }
 
       const fetched = await fetchNextBatch(sb, cursor);
       let { noMoreAfterThis } = fetched;
@@ -1281,7 +1319,7 @@ ${STYLE_RULES}`;
         period_to: cursor,
         item_count: totalProcessed,
         content: `${totalProcessed}건 처리(배치 ${batchesRun}개) · 새 클러스터 ${totalNewClusters}개 · 기존 클러스터 갱신 ${touchedClusterIds.size}건` +
-          (hasMoreBacklog ? ` · 아직 밀린 게 남음(${stoppedReason === "time_budget" ? "시간 예산 초과" : "배치 수 한도 초과"}) — 다음 자동 실행이 이어서 처리` : "") +
+          (hasMoreBacklog ? ` · 아직 밀린 게 남음(${stoppedReason === "time_budget" ? "시간 예산 초과" : stoppedReason === "ai_budget" ? "AI 하루 한도 나눠 쓰는 중" : "배치 수 한도 초과"}) — 다음 자동 실행이 이어서 처리` : "") +
           (skippedOldBacklog ? ` · 48시간 넘게 밀린 오래된 백로그는 건너뛰고 최근 것부터 처리함` : ""),
         signals: [],
       });
@@ -1746,19 +1784,26 @@ export default async function handler(req, res) {
   }
 
   // summarizeCore의 응답을 가로채서 잠금 해제 메모로 남김(화면 상단 "자동 요약" 표시에 쓰임)
-  let code = 200, body = {}, rescored = 0, unbundled = 0, verified = 0;
+  let code = 200, body = {}, rescored = 0, unbundled = 0, verified = 0, budgetWait = false;
   const capture = { status(c) { code = c; return capture; }, json(j) { body = j; } };
   try {
     modelCandidates = null; modelDb = sb; lastModelUsed = "";
+    autoMode = !!(req.body && req.body.auto); // api/tick.js가 부른 자동 실행만 하루 한도 몫을 지킴
+    await loadBudget(sb);
     try { weights = await trainAndSave(sb); }
     catch (err) { weights = S.BASE_WEIGHTS; console.error("▲/▼ 학습 실패(무시):", err.message); }
-    await summarizeCore(req, capture, sb, GEMINI_API_KEY);
+    if (autoMode && aiRoom() <= 0) {
+      budgetWait = true;
+      body = { skipped: true, ai_budget: true, message: "AI 하루 한도를 나눠 쓰는 중 — 다음 차례에 정리" };
+    } else {
+      await summarizeCore(req, capture, sb, GEMINI_API_KEY);
+    }
     // 새 글 정리가 밀려 있지 않을 때만 옛 카드를 한 묶음 다시 봄. 여기서 실패해도 새 글 정리 결과에는 영향 없게 따로 감쌈
     if (code === 200) {
       try { unbundled = await unbundleClusters(sb); }
       catch (err) { console.error("묶인 카드 풀기 실패(무시):", err.message); }
     }
-    if (code === 200 && !body.has_more_backlog) {
+    if (code === 200 && !body.has_more_backlog && !budgetWait && (!autoMode || aiRoom() > EXTRA_RESERVE)) {
       try { rescored = await rescoreOldClusters(sb, GEMINI_API_KEY); }
       catch (err) { console.error("옛 카드 다시 보기 실패(무시):", err.message); }
       try { if (await fillChecks(sb, GEMINI_API_KEY)) weights = await trainAndSave(sb); }
@@ -1769,9 +1814,12 @@ export default async function handler(req, res) {
   } catch (err) {
     code = 500; body = { error: String(err.message || err) };
   }
-  const note = code !== 200 ? `오류: ${body.error || code}`
+  try { await saveBudget(sb); } catch (err) { console.error("AI 사용 횟수 저장 실패(무시):", err.message); }
+  const used = autoMode ? ` · AI 오늘 ${Math.min(aiUsed, DAILY_AI_BUDGET)}/${DAILY_AI_BUDGET}회` : "";
+  const note = (code !== 200 ? `오류: ${body.error || code}`
+    : budgetWait ? `AI 한도 나눠 쓰는 중 — 새 글은 다음 차례에 정리`
     : body.skipped ? (rescored ? `새 글 없음 · 옛 카드 ${rescored}개 다시 봄` : "새 글 없음") + (unbundled ? ` · 묶인 글 ${unbundled}개 분리` : "") + (verified ? ` · 상위 ${verified}개 검사` : "")
-    : `${body.item_count}건 정리(새 카드 ${body.new_clusters}개, 갱신 ${body.updated_clusters}개)` + (body.has_more_backlog ? " · 밀린 것 남음" : "") + (lastModelUsed ? ` · ${lastModelUsed}` : "");
+    : `${body.item_count}건 정리(새 카드 ${body.new_clusters}개, 갱신 ${body.updated_clusters}개)` + (body.has_more_backlog ? " · 밀린 것 남음" : "") + (lastModelUsed ? ` · ${lastModelUsed}` : "")) + used;
   await releaseLock(sb, note);
   res.status(code).json(body);
 }
