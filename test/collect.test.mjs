@@ -7,7 +7,7 @@ import { makeDb } from "./mock-supabase.mjs";
 let db;
 mock.module("@supabase/supabase-js", { namedExports: { createClient: () => db.client } });
 process.env.SUPABASE_URL = "x"; process.env.SUPABASE_SERVICE_KEY = "x";
-const { runCollect, parseTelegramPage } = await import("../scraper/collect.mjs");
+const { runCollect, parseTelegramPage, cutChars, cleanText } = await import("../scraper/collect.mjs");
 const { default: pollHandler } = await import("../api/poll.js");
 
 // 가짜 채널: 글 번호 1..last, 1분 간격. t.me/s 처럼 한 페이지에 최근 20개(before 있으면 그 앞 20개)
@@ -132,4 +132,14 @@ test("웹 미리보기가 꺼진 채널은 '새 글 없음'이 아니라 '못 �
     assert.equal(r.inserted, 2);
     assert.match(db.DB.status.find(s => s.id === 1).last_note, /못 읽는 채널: closed/);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("제목 자를 때 이모지를 반쪽으로 자르지 않음(깨진 글자 하나가 저장 전체를 실패시키던 문제)", () => {
+  const text = "가".repeat(59) + "🚀뒤";
+  const cut = cutChars(text, 60);
+  assert.equal(Array.from(cut).length, 60);
+  assert.ok(cut.endsWith("🚀"));
+  assert.ok(!/[\uD800-\uDFFF]/.test(cleanText("a\uD83Db\u0000c")));
+  assert.equal(cleanText("a\uD83Db\u0000c"), "abc");
+  assert.equal(cleanText("x🚀y"), "x🚀y");
 });

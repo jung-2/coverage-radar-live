@@ -135,14 +135,24 @@ export function parseTelegramPage(html, handle) {
   return posts.map((p) => ({ ...p, handle }));
 }
 
+// 글자 단위로 자름(이모지 같은 2칸짜리 글자를 반쪽으로 자르지 않게) + DB가 거부하는 글자(널 문자·짝 없는 반쪽 글자)는 지움.
+// (2026-12-02) 예전엔 slice(0, 60)이 이모지를 반쪽으로 잘라서, 그런 글 하나 때문에 텔레그램 저장 전체가 매번 실패했음(약 17시간 0건).
+export function cleanText(s) {
+  return String(s || "").replace(/\u0000/g, "").replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+}
+export function cutChars(s, n) {
+  const chars = Array.from(cleanText(s));
+  return chars.length > n ? chars.slice(0, n).join("") : chars.join("");
+}
+
 function telegramItem(p) {
-  const flat = p.rawText.replace(/\s+/g, " ");
-  const title = flat.length > 60 ? flat.slice(0, 60) + "…" : flat;
+  const flat = cleanText(p.rawText).replace(/\s+/g, " ");
+  const title = Array.from(flat).length > 60 ? cutChars(flat, 60) + "…" : flat;
   return {
     title,
     // 뉴스정리/브리핑 스타일 글은 꽤 길 수 있어서 넉넉하게 저장(2026-09-23 늘림) —
     // summarize.js의 텔레그램 다중뉴스 분리 단계가 원문 전체를 봐야 정확히 쪼갤 수 있음.
-    summary: p.rawText.slice(0, 3000),
+    summary: cutChars(p.rawText, 3000),
     url: `https://t.me/${p.post}`,
     source: `텔레그램: ${p.handle}`,
     source_type: "telegram",
