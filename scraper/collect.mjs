@@ -145,6 +145,39 @@ export function cutChars(s, n) {
   return chars.length > n ? chars.slice(0, n).join("") : chars.join("");
 }
 
+export function cleanItem(it) {
+  const out = {};
+  for (const [k, v] of Object.entries(it)) out[k] = typeof v === "string" ? cleanText(v) : v;
+  return out;
+}
+
+// (2026-12-02) 예전엔 한 번에 몰아서 저장하다가 글 하나만 이상해도 전체가 실패했고, 그 실패가 로그에만 남아서
+// 17시간 동안 아무도 몰랐음. 지금은 실패하면 반씩 나눠 다시 저장해서 문제 있는 글만 빼고 나머지는 다 저장하고,
+// 빠진 개수를 status 메모("저장 실패 N건")에 남겨 화면이 빨갛게 보여줌.
+export async function saveItems(supabase, items) {
+  let inserted = 0, failed = 0, lastError = "";
+  async function save(rows) {
+    if (!rows.length) return;
+    // 실패가 너무 많으면(DB가 통째로 안 되는 경우) 더 쪼개 보지 않고 나머지를 실패로 셈 — 요청이 수백 번 나가지 않게
+    if (failed >= 20) { failed += rows.length; return; }
+    const { data, error } = await supabase
+      .from("items")
+      .upsert(rows, { onConflict: "url", ignoreDuplicates: true }) // url 중복은 DB가 무시(경합에도 안전)
+      .select("id");
+    if (!error) { inserted += data?.length || 0; return; }
+    if (rows.length === 1) {
+      failed++; lastError = error.message;
+      console.error("저장 실패(이 글만 건너뜀):", rows[0].url, error.message);
+      return;
+    }
+    const mid = Math.ceil(rows.length / 2);
+    await save(rows.slice(0, mid));
+    await save(rows.slice(mid));
+  }
+  await save(items);
+  return { inserted, failed, lastError };
+}
+
 function telegramItem(p) {
   const flat = cleanText(p.rawText).replace(/\s+/g, " ");
   const title = Array.from(flat).length > 60 ? cutChars(flat, 60) + "…" : flat;
@@ -280,18 +313,11 @@ export async function runCollect(supabase, mode, { trigger = "github" } = {}) {
 
   console.log(`수집된 원시 항목: ${allItems.length}건 (중복은 DB unique(url)에서 자동 무시)`);
 
-  let inserted = 0;
-  if (allItems.length) {
-    // url 중복은 upsert + ignoreDuplicates로 DB 레벨에서 처리 (경합 조건에도 안전)
-    const { data, error } = await supabase
-      .from("items")
-      .upsert(allItems, { onConflict: "url", ignoreDuplicates: true })
-      .select("id");
-    if (error) {
-      console.error("insert 실패:", error.message);
-    } else {
-      inserted = data?.length || 0;
-    }
+  // 저장 전에 모든 글자 칸을 정리(DB가 거부하는 글자 제거)하고, 그래도 실패하면 문제 있는 글만 빼고 나머지는 저장함
+  allItems = allItems.map(cleanItem);
+  const { inserted, failed, lastError } = await saveItems(supabase, allItems);
+  if (failed) {
+    note += ` · 저장 실패 ${failed}건(${String(lastError || "").slice(0, 80)})`;
   }
 
   let purged = 0;

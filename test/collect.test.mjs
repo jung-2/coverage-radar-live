@@ -7,7 +7,7 @@ import { makeDb } from "./mock-supabase.mjs";
 let db;
 mock.module("@supabase/supabase-js", { namedExports: { createClient: () => db.client } });
 process.env.SUPABASE_URL = "x"; process.env.SUPABASE_SERVICE_KEY = "x";
-const { runCollect, parseTelegramPage, cutChars, cleanText } = await import("../scraper/collect.mjs");
+const { runCollect, parseTelegramPage, cutChars, cleanText, saveItems, cleanItem } = await import("../scraper/collect.mjs");
 const { default: pollHandler } = await import("../api/poll.js");
 
 // 가짜 채널: 글 번호 1..last, 1분 간격. t.me/s 처럼 한 페이지에 최근 20개(before 있으면 그 앞 20개)
@@ -142,4 +142,34 @@ test("제목 자를 때 이모지를 반쪽으로 자르지 않음(깨진 글자
   assert.ok(!/[\uD800-\uDFFF]/.test(cleanText("a\uD83Db\u0000c")));
   assert.equal(cleanText("a\uD83Db\u0000c"), "abc");
   assert.equal(cleanText("x🚀y"), "x🚀y");
+});
+
+test("저장할 글 중 하나만 DB가 거부해도 나머지는 다 저장하고 실패 개수를 셈", async () => {
+  const saved = [];
+  let calls = 0;
+  const fake = { from: () => ({ upsert: (rows) => ({ select: async () => {
+    calls++;
+    if (rows.some(r => r.bad)) return { data: null, error: { message: "unsupported Unicode escape sequence" } };
+    saved.push(...rows); return { data: rows.map((_, i) => ({ id: i })), error: null };
+  } }) }) };
+  const items = Array.from({ length: 50 }, (_, i) => ({ url: `u${i}`, bad: i === 17 }));
+  const r = await saveItems(fake, items);
+  assert.equal(r.inserted, 49);
+  assert.equal(r.failed, 1);
+  assert.equal(saved.length, 49);
+  assert.ok(calls < 20);
+});
+
+test("DB가 통째로 안 되면 끝없이 쪼개 보지 않음", async () => {
+  let calls = 0;
+  const fake = { from: () => ({ upsert: () => ({ select: async () => { calls++; return { data: null, error: { message: "down" } }; } }) }) };
+  const r = await saveItems(fake, Array.from({ length: 600 }, (_, i) => ({ url: `u${i}` })));
+  assert.equal(r.inserted, 0);
+  assert.equal(r.failed, 600);
+  assert.ok(calls < 150, `요청 ${calls}번`);
+});
+
+test("저장 전에 모든 글자 칸에서 깨진 글자를 지움", () => {
+  const it = cleanItem({ title: "a\uD83D", summary: "b\u0000", n: 3, x: null });
+  assert.deepEqual(it, { title: "a", summary: "b", n: 3, x: null });
 });

@@ -1514,6 +1514,20 @@ function statusLabel(iso){
 }
 // 자동 처리(status id 3 = 마지막 자동 요약)가 20분 넘게 안 돌았으면 경고 — 예약(pg_cron)이 꺼졌거나 서버 오류
 const AUTO_STALE_MS = 20 * 60 * 1000;
+// (2026-12-02) 수집은 도는데 DB 저장이 실패하거나 새 글이 안 들어오는 경우를 바로 보이게 함 —
+// 예전에 저장 실패가 로그에만 남아서 텔레그램이 17시간 0건이었는데 화면은 멀쩡해 보였음.
+// "저장 실패 N건"은 scraper/collect.mjs가 status 메모에 남기는 문구(한쪽만 바꾸지 말 것)
+function saveFailWarn(label, row){
+  const m = String(row?.last_note || "").match(/저장 실패 (\d+)건/);
+  return m ? ` <span class="auto-warn">· ${label} 저장 실패 ${m[1]}건</span>` : "";
+}
+const TG_SILENT_MS = 6 * 3600 * 1000; // 채널 50여 개에서 6시간 넘게 새 글이 하나도 없으면 수집 이상으로 봄
+function tgSilentWarn(){
+  if (!tgItems.length) return "";
+  const last = tgItems.reduce((m, it) => (it.published_at > m ? it.published_at : m), "");
+  if (!last || Date.now() - new Date(last).getTime() < TG_SILENT_MS) return "";
+  return ` <span class="auto-warn">· 텔레그램 새 글 ${Math.floor((Date.now() - new Date(last).getTime()) / 3600000)}시간째 없음</span>`;
+}
 function renderStatus(){
   const tg = statusRows[1], kw = statusRows[2], auto = statusRows[3];
   const el = document.getElementById("last-updated");
@@ -1523,7 +1537,8 @@ function renderStatus(){
   el.innerHTML = `자동 정리 ${statusLabel(autoAt)}`
     + (stale ? ` <span class="auto-warn">· 자동 처리 멈춤</span>` : autoErr ? ` <span class="auto-warn">· 오류</span>` : "")
     + ` · 텔레그램 수집 ${statusLabel(tg?.last_run_at)} · 키워드 수집 ${statusLabel(kw?.last_run_at)}`
-    + (unreadableChannels().length ? ` <span class="auto-warn">· 못 읽는 채널 ${unreadableChannels().length}개</span>` : "");
+    + (unreadableChannels().length ? ` <span class="auto-warn">· 못 읽는 채널 ${unreadableChannels().length}개</span>` : "")
+    + saveFailWarn("텔레그램", tg) + saveFailWarn("키워드", kw) + tgSilentWarn();
   renderCoverage();
   el.title = `자동 정리: ${auto?.last_note || "-"}
 텔레그램 요약 기록: ${lastBriefing?.content || "-"}
