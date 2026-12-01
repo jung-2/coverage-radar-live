@@ -214,7 +214,6 @@
   .excerpt{font-size:12.5px;color:var(--text);margin-top:6px;line-height:1.6;white-space:pre-line;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:7;-webkit-box-orient:vertical;overflow:hidden;}
   .link-btn{font-family:inherit;font-size:10.5px;color:var(--info);background:none;border:none;padding:0;cursor:pointer;margin-top:5px;text-align:left;}
   .link-btn:hover{text-decoration:underline;}
-  .hot-score{font-size:10.5px;font-weight:600;color:var(--miss);margin-left:8px;white-space:nowrap;}
   .hot-rows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(6,auto);grid-auto-flow:column;column-gap:24px;}
   @media (max-width:900px){.hot-rows{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-auto-flow:row;}}
   .hot-row{break-inside:avoid;padding:3.5mm 0;}  /* 뉴스 사이 약 7mm(위아래 3.5mm씩, 사용자 지정) */
@@ -849,7 +848,7 @@ function hotListHtml(clusters){
     const keyHtml = headline.startsWith(key) ? "" : `<span class="hot-key">${esc(key)}</span>`;
     return `<div class="hot-row">${newBadge(c.updated_at)}<span class="hot-time">${kstTimeLabel(c.updated_at)}</span>${keyHtml}`
       + `<button class="link-btn" data-open="${esc(c.id)}">${esc(headline)}</button>`
-      + `<span class="hot-score" title="${v.why ? esc(v.why) : `AI 점수 ${v.score}점`}${v.channels > 1 ? ` + 채널 ${v.channels}곳` : ""}">${v.score}점${v.channels > 1 ? ` · 채널 ${v.channels}곳` : ""}${v.reason ? ` · ${esc(v.reason)}` : ""}${v.verifyReason ? ` · 검사: ${esc(v.verifyReason)}` : ""}${v.why ? ` · (${esc(v.why)})` : ""}</span>` + voteHtml(c)
+      + voteHtml(c)
       + (why ? `<div class="hot-why">${noteInline(why)}</div>` : "")
       + `</div>`;
   }).join("");
@@ -897,7 +896,6 @@ async function openDrawer(id){
   const head = `<button class="drawer-close" id="drawer-close">닫기 ✕</button>
     <div class="sig-top" style="margin-bottom:6px">${impactBadge(c.impact)}${v.reason ? `<span class="impact-reason">${esc(v.reason)}</span>` : ""}<span class="post-time">마지막 업데이트 ${kstFullLabel(c.updated_at)}</span></div>
     <h2>${esc(headText(c))}</h2>
-    ${v.why ? `<div class="hot-learn">점수 ${v.score}점 = ${esc(v.why)}</div>` : ""}
     <div class="sig-top">${targets}</div>
     ${factsHtml}${notesHtml}
     <h3>원문 ${v.sources.length}건 (최근 것부터)</h3>`;
